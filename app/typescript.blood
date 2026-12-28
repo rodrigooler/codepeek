@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 priv const QUERY: str = r"
 (ERROR) @error

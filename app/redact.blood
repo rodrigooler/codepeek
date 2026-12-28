@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // Output goes into a model's context: secret-looking values are replaced before anything is printed.
 // Errs toward hiding; code files only lose string literals, config files also bare values.

@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // HTTP routes. A token pass records per file the routes (`H`), where a router is mounted (`U`) and a
 // router's own prefix (`P`); `routes` joins them across files. Routers are keyed by (file, enclosing

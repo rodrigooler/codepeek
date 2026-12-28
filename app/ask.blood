@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // Search by meaning: one vector per definition from the local llama-server (EmbeddingGemma) on a unix
 // socket, so code never leaves the machine. Vectors are cached per git blob, model and extractor build.
@@ -9,7 +9,7 @@ priv const BODY_LINES: u64 = 12
 priv const VECTOR: u64 = 3072
 
 pub fn socket_path(home: str) -> str needs { std.sys.Env } {
-    std.sys.Env.var("CODEMAP_EMBED_SOCK") ?? "$home/.local/share/codemap/embed.sock"
+    std.sys.Env.var("CODEPEEK_EMBED_SOCK") ?? "$home/.local/share/codepeek/embed.sock"
 }
 
 /// The reply body, or `.None` when the server cannot be reached or does not answer in 60 s.
@@ -125,7 +125,7 @@ priv fn score(f: File, defs: [Rec], vectors: [u8], query: [f64], mut found: Vec<
 /// The ten definitions closest in meaning to `question`; indexes what is not cached yet. Exit status.
 pub fn ask(repo: Repo, top: str, cache: str, sock: str, model: str, question: str, path: str, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let .Some(qv) = embed(sock, "task: search result | query: $question") else {
-        std.sys.Stdio.eprintln("codemap: the embedding server at $sock did not return a vector")
+        std.sys.Stdio.eprintln("codepeek: the embedding server at $sock did not return a vector")
         return 3
     }
     let query: Vec<f64> = []
@@ -163,12 +163,12 @@ pub fn ask(repo: Repo, top: str, cache: str, sock: str, model: str, question: st
         for r in defs {
             if r.line > lines.len() { break }
             let .Some(v) = embed(sock, passage(lines.view_of(), r)) else {
-                std.sys.Stdio.eprintln("\ncodemap: the embedding server stopped answering at ${t.path}:${r.line}; run ask again to resume")
+                std.sys.Stdio.eprintln("\ncodepeek: the embedding server stopped answering at ${t.path}:${r.line}; run ask again to resume")
                 return 3
             }
             for b in v { vectors.push(b) }
             done += 1
-            if done % 50 == 0 || done == missing { std.sys.Stdio.eprintln("codemap: indexed $done/$missing definitions") }
+            if done % 50 == 0 || done == missing { std.sys.Stdio.eprintln("codepeek: indexed $done/$missing definitions") }
         }
         if vectors.len() != defs.len() * VECTOR { continue }
         score(repo.files[t.file], defs.view_of(), vectors.view_of(), query.view_of(), mut found)
@@ -176,7 +176,7 @@ pub fn ask(repo: Repo, top: str, cache: str, sock: str, model: str, question: st
             std.sys.Fs.make_dir_all("$dir/${language_of(t.path)}")?
             std.sys.Fs.write_atomic("$dir/${language_of(t.path)}/${t.blob}", vectors)?
         } catch {
-            err => std.sys.Stdio.eprintln("codemap: cache not written: $err"),
+            err => std.sys.Stdio.eprintln("codepeek: cache not written: $err"),
         }
     }
     found.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.row.cmp(b.row) } }

@@ -518,7 +518,7 @@ priv fn js_scan_html_comment(mut lex: ExtLexer, src: [u8]) -> bool {
 }
 
 // Differs from upstream: `&` does not end the text, so a bare `A & B` in JSX parses.
-// Character references are read as text, which codemap does not care about.
+// Character references are read as text, which codepeek does not care about.
 priv fn js_scan_jsx_text(mut lex: ExtLexer, src: [u8]) -> bool {
     let saw_text = false
     let at_newline = false
@@ -595,7 +595,7 @@ priv fn js_scan(lang: Language, ext_lex_state: u16, mut lex: ExtLexer, src: [u8]
     if v_qmark {
         return js_scan_ternary_qmark(mut lex, src)
     }
-    // HTML comments are not scanned (codemap parses TS only, where they are not comments): upstream's
+    // HTML comments are not scanned (codepeek parses TS only, where they are not comments): upstream's
     // guard let `"<!--"` inside a JSX attribute string be read as one.
     false
 }

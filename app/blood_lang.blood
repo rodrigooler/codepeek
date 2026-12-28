@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // A token scanner, not a parser: it only has to skip comments and strings, spot `fn name` and `name(`,
 // and follow braces to know which function a call is in.

@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // Line and word extractors for the languages without a grammar here: Python, shell, SQL, Makefile.
 // Comments and string contents are blanked first, so nothing below can be fooled by them.

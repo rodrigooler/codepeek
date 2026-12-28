@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 pub fn matches(name: str, want: str) -> bool {
     name == want || name.ends_with(".$want")
@@ -43,7 +43,7 @@ priv fn print_span(top: str, f: File, from: u64, to: u64, title: str, mut printe
     if printed >= 300 { return }
     let text = try { std.sys.Fs.read_text("$top/${f.path}")? } catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("codemap: ${f.path}: cannot read: $kind")
+            std.sys.Stdio.eprintln("codepeek: ${f.path}: cannot read: $kind")
             return
         },
         std.Malformed => { return },
@@ -671,7 +671,7 @@ pub fn callers(mut repo: Repo, e: Engine, top: str, name: str, path: str, depth:
     } else if total(open) > 0 {
         out.push_str("== ambiguous: member call or unresolved import (${total(open)})\n")
         emit(open, 50, "", mut out)
-        if found == 0 { std.sys.Stdio.eprintln("codemap: unsure: no resolved caller of $name; ${total(open)} ambiguous call sites listed") }
+        if found == 0 { std.sys.Stdio.eprintln("codepeek: unsure: no resolved caller of $name; ${total(open)} ambiguous call sites listed") }
     }
     found + total(open)
 }

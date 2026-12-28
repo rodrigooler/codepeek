@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end test of bin/codemap (run ./build.sh first). CODEMAP=path tests another binary.
+# End-to-end test of bin/codepeek (run ./build.sh first). CODEPEEK=path tests another binary.
 set -uo pipefail
-BIN=${CODEMAP:-$(cd "$(dirname "$0")" && pwd)/bin/codemap}
+BIN=${CODEPEEK:-$(cd "$(dirname "$0")" && pwd)/bin/codepeek}
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export HOME=$T/home
@@ -13,8 +13,8 @@ check() { # name expected actual
     printf 'FAIL %s\n--- want\n%s\n--- got\n%s\n' "$1" "$2" "$3"
   fi
 }
-entries() { find "$HOME/.cache/blood-codemap" -type f -not -path '*/idx/*' 2>/dev/null | sort; }
-segments() { find "$HOME/.cache/blood-codemap" -name '*.seg' 2>/dev/null | sort; }
+entries() { find "$HOME/.cache/codepeek" -type f -not -path '*/idx/*' 2>/dev/null | sort; }
+segments() { find "$HOME/.cache/codepeek" -name '*.seg' 2>/dev/null | sort; }
 
 git init -q "$T/repo" && cd "$T/repo" || exit 1
 mkdir src
@@ -64,7 +64,7 @@ git worktree add -q "$T/wt" -b other
 touch "$T/stamp"
 check "worktree gives the same answer" "$("$BIN" callers save)" "$(cd "$T/wt" && "$BIN" callers save)"
 check "worktree adds no entries" "$before" "$(entries)"
-check "worktree rewrites no entries" "" "$(find "$HOME/.cache/blood-codemap" -type f -newer "$T/stamp")"
+check "worktree rewrites no entries" "" "$(find "$HOME/.cache/codepeek" -type f -newer "$T/stamp")"
 
 # the second checkout is answered from the cache: plant a marker in one entry and see it come out
 entry=$(grep -l $'\tPage\t' $(entries))
@@ -89,7 +89,7 @@ src/c.blood:7 caller
 == ambiguous: member call or unresolved import (1)
 src/a.ts:5 store' "$("$BIN" callers save)"
 rm src/new.ts src/b.tsx
-check "deleted files disappear silently" 'codemap: no definition named Card, and no calls of it' "$("$BIN" callers Card 2>&1)"
+check "deleted files disappear silently" 'codepeek: no definition named Card, and no calls of it' "$("$BIN" callers Card 2>&1)"
 
 printf 'export const Amp = () => <p>A & B &nbsp; {save(9)}</p>\n' > src/amp.tsx
 check "bare ampersand in JSX parses" 'src/amp.tsx:1 Amp' "$("$BIN" callers save 2>&1 | grep amp)"
@@ -98,7 +98,7 @@ rm src/amp.tsx
 echo 'function (((' > src/bad.ts
 check "an unparsed file that cannot change the answer is not reported" '' "$("$BIN" def save 2>&1 >/dev/null)"
 printf 'save (((\n' > src/bad.ts; printf 'save (((\n' > src/bad2.ts
-check "unparsed files that may hold the name: one line" 'codemap: approximate (parse errors): src/bad.ts, src/bad2.ts' "$("$BIN" def save 2>&1 >/dev/null)"
+check "unparsed files that may hold the name: one line" 'codepeek: approximate (parse errors): src/bad.ts, src/bad2.ts' "$("$BIN" def save 2>&1 >/dev/null)"
 rm src/bad2.ts
 # a tagged template with type arguments does not parse; the calls must still be found
 printf 'export function q() { return sql<T>`a ${save(1)} save(2)` }\nexport function z() { m(/customer'\''s `/); save("save(3)") }\n' > src/bad.ts
@@ -173,7 +173,7 @@ pub fn unit(x: u64) -> u64 needs { std.sys.Fs } {
 }' "$("$BIN" show unit)"
 check "search names the enclosing symbol" 'pkg/db/src/client.ts
  2 conn: return "needle"' "$("$BIN" search 'need[l]e')"
-check "search with no match" 'codemap: no match for zzzz 1' "$(out=$("$BIN" search zzzz 2>&1); echo "$out $?")"
+check "search with no match" 'codepeek: no match for zzzz 1' "$(out=$("$BIN" search zzzz 2>&1); echo "$out $?")"
 check "search rejects a bad pattern" 2 "$("$BIN" search '(' >/dev/null 2>&1; echo $?)"
 check "impact of a clean tree" '' "$("$BIN" impact)"
 sed -i.bak 's/"needle"/"changed"/' pkg/db/src/client.ts && rm pkg/db/src/client.ts.bak
@@ -402,19 +402,19 @@ socketserver.UnixStreamServer(sys.argv[1], H).serve_forever()
 X
 python3 "$T/fake.py" "$T/e.sock" "$T/requests" & fake=$!
 for _ in {1..50}; do [[ -S $T/e.sock ]] && break; sleep 0.1; done
-export CODEMAP_EMBED_SOCK=$T/e.sock
+export CODEPEEK_EMBED_SOCK=$T/e.sock
 git init -q "$T/ask" && cd "$T/ask" || exit 1
 printf '// refund a payment to the customer\nexport function giveBack() {}\n\nexport function paint() { return "color" }\n' > a.ts
 git add -A && git -c user.name=t -c user.email=t@t commit -qm init || exit 1
 : > "$T/requests"
-check "ask ranks by meaning and reports progress" 'codemap: indexed 2/2 definitions
+check "ask ranks by meaning and reports progress" 'codepeek: indexed 2/2 definitions
 a.ts:2 function giveBack' "$("$BIN" ask 'refund payment customer' 2>&1 | head -2)"
 check "one request per definition and one for the question" 3 "$(wc -l < "$T/requests" | tr -d ' ')"
 git worktree add -q "$T/askwt" -b other
 check "another worktree reuses the vectors" 'a.ts:2 function giveBack' "$(cd "$T/askwt" && "$BIN" ask 'refund payment customer' 2>&1 | head -1)"
 check "only the question was embedded again" 4 "$(wc -l < "$T/requests" | tr -d ' ')"
 kill $fake; wait $fake 2>/dev/null
-check "ask without a server fails clearly" "3 codemap: embedding server not reachable at $T/e.sock (set CODEMAP_EMBED_SOCK to a llama-server socket)" "$(out=$("$BIN" ask x 2>&1); echo "$? $out")"
+check "ask without a server fails clearly" "3 codepeek: embedding server not reachable at $T/e.sock (set CODEPEEK_EMBED_SOCK to a llama-server socket)" "$(out=$("$BIN" ask x 2>&1); echo "$? $out")"
 
 # `this.x()` and `self.x()` stay inside their class or impl, even when `x` has several definitions
 git init -q "$T/own" && cd "$T/own" || exit 1
@@ -479,23 +479,23 @@ run() { local out rc; out=$("$BIN" "$@" 2>&1); rc=$?; printf '%s\n%s' "$out" "$r
 check "search PATH is a substring, like elsewhere" 'svc/cash-out.service.ts
  9 enqueue: export function enqueue(db: Db) { db.insert(1); return new Box().put() }
 0' "$(run search 'function enqueue' cash-out)"
-check "search PATH matching nothing" 'codemap: infra/nope matches no file
+check "search PATH matching nothing" 'codepeek: infra/nope matches no file
 1' "$(run search enqueue infra/nope)"
-check "unknown name" 'codemap: no definition named nope
+check "unknown name" 'codepeek: no definition named nope
 1' "$(run def nope)"
-check "name outside PATH" 'codemap: no definition of execute in a file matching ledger
+check "name outside PATH" 'codepeek: no definition of execute in a file matching ledger
 1' "$(run show execute ledger)"
-check "PATH matching no source file" 'codemap: infra/nope matches no source file
+check "PATH matching no source file" 'codepeek: infra/nope matches no source file
 1' "$(run callers execute infra/nope)"
-check "a type has no calls" 'codemap: no calls of Adapter (Adapter is a interface; try codemap search Adapter)
+check "a type has no calls" 'codepeek: no calls of Adapter (Adapter is a interface; try codepeek search Adapter)
 1' "$(run callers Adapter)"
-check "no route" 'codemap: no route matching /v9
+check "no route" 'codepeek: no route matching /v9
 1' "$(run routes /v9)"
-check "clean impact" 'codemap: no changed symbols since HEAD
+check "clean impact" 'codepeek: no changed symbols since HEAD
 1' "$(run impact)"
-check "unknown flag" 'codemap: unknown flag -i (see codemap --help; put `--` before a PATTERN starting with `-`)
+check "unknown flag" 'codepeek: unknown flag -i (see codepeek --help; put `--` before a PATTERN starting with `-`)
 2' "$(run search -i cash)"
-check "-- takes a PATTERN starting with a dash" 'codemap: no match for -zz
+check "-- takes a PATTERN starting with a dash" 'codepeek: no match for -zz
 1' "$(run search -- -zz)"
 check "exit codes are in --help" 1 "$("$BIN" def --help | grep -c 'Exit: 0 results, 1 nothing found')"
 check "object callbacks are not callers, rows appear once, tests are summed" 'svc/idempotency.ts:4 api
@@ -549,12 +549,12 @@ git worktree add -q "$T/idxwt" -b other
 check "index: another worktree shares it" "$want 1" "$(cd "$T/idxwt" && "$BIN" callers hit 2>&1) $(segments | wc -l | tr -d ' ')"
 
 printf 'CMI1 garbage' > "$(segments)"
-check "index: a damaged segment is rebuilt, not read as empty" "codemap: damaged index segment, rebuilding
+check "index: a damaged segment is rebuilt, not read as empty" "codepeek: damaged index segment, rebuilding
 $want" "$("$BIN" callers hit 2>&1)"
 check "index: the rebuilt segment is clean" "$want" "$("$BIN" callers hit 2>&1)"
 seg=$(segments)
 printf 'X' | dd of="$seg" bs=1 seek=$(($(wc -c < "$seg") - 20)) conv=notrunc 2>/dev/null
-check "index: one flipped byte is noticed" "codemap: damaged index segment, rebuilding
+check "index: one flipped byte is noticed" "codepeek: damaged index segment, rebuilding
 $want" "$("$BIN" callers hit 2>&1)"
 mv "$(segments)" "$T/aside"
 check "index: a deleted segment is rebuilt" "$want 1" "$("$BIN" callers hit 2>&1) $(segments | wc -l | tr -d ' ')"
@@ -570,7 +570,7 @@ check "index: a dirty file" "$want
 c.ts:2 three" "$("$BIN" callers hit 2>&1)"
 git checkout -q c.ts
 git rm -q b.ts
-check "index: a deleted file" 'codemap: no calls of hit found' "$("$BIN" callers hit 2>&1)"
+check "index: a deleted file" 'codepeek: no calls of hit found' "$("$BIN" callers hit 2>&1)"
 git reset -q --hard
 check "index: def in an unchanged file" 'c.ts:1 function unrelated' "$("$BIN" def unrelated 2>/dev/null)"
 
@@ -644,7 +644,7 @@ check "object functions: the receiver names the object" '== obj.ts:2 (2)
 obj.ts:3 detail
 use.ts:3 a
 == obj.ts:5 (0)' "$("$BIN" callers lists 2>&1)"
-check "library receivers are not callers; an unknown one is marked unsure" 'codemap: unsure: no resolved caller of get; 1 ambiguous call sites listed
+check "library receivers are not callers; an unknown one is marked unsure" 'codepeek: unsure: no resolved caller of get; 1 ambiguous call sites listed
 == ambiguous: member call or unresolved import (1)
 use.ts:6 d' "$("$BIN" callers get 2>&1)"
 check "namespace import" 'use.ts:7 e' "$("$BIN" callers helper)"
@@ -744,7 +744,7 @@ check "env values: examples only" '.env.example
  1 API_KEY: API_KEY=example' "$("$BIN" search API_KEY)"
 check "env values: show" '== .env.example:1 var API_KEY
 API_KEY=example' "$("$BIN" show API_KEY)"
-check "env values: outline refuses" 'codemap: .env: env file, not read (it may hold secrets)' "$("$BIN" outline .env 2>&1)"
+check "env values: outline refuses" 'codepeek: .env: env file, not read (it may hold secrets)' "$("$BIN" outline .env 2>&1)"
 # secret-looking values never come out (all values below are fake)
 mkdir sec
 printf 'services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: fakepw123\n      DATABASE_URL: postgres://app:fakeurlpw@db:5432/x\n    cert: |\n      -----BEGIN PRIVATE KEY-----\n      FAKEKEYBODY\n      -----END PRIVATE KEY-----\n  password: |\n    fakeblock1\nenv:\n  - name: DB_PASSWORD\n    value: fakek8s1\n' > sec/c.yaml
@@ -789,7 +789,7 @@ printf 'CREATE TABLE a (id int);\nCREATE TABLE b (id int);\n' > packages/lib/src
 git add -A && git -c user.name=t -c user.email=t@t commit -qm init || exit 1
 ov=$("$BIN" overview 2>&1)
 for want in ' apps/api/ 2 (ts 2), 2 routes, 1 tests' ' apps/api/ -> packages/lib/ 1' ' files: apps/api/src/main.ts' \
-  '== tables: 2 after folding packages/lib/src/db/migrations (`codemap table NAME`)' ' helper 3  packages/lib/src/index.ts:1'; do
+  '== tables: 2 after folding packages/lib/src/db/migrations (`codepeek table NAME`)' ' helper 3  packages/lib/src/index.ts:1'; do
   check "overview: $want" yes "$(grep -qxF -- "$want" <<<"$ov" && echo yes || echo no)"
 done
 check "overview hides secrets in scripts" no "$(grep -q fakeov111 <<<"$ov" && echo yes || echo no)"
@@ -797,7 +797,7 @@ check "overview: warm equals cold" "$ov" "$("$BIN" overview 2>&1)"
 echo 'export const y = () => helper()' >> apps/api/src/main.ts
 git -c user.name=t -c user.email=t@t commit -qam more
 check "overview follows a new commit" ' helper 4  packages/lib/src/index.ts:1' "$("$BIN" overview | grep ' helper ')"
-find "$HOME/.cache/blood-codemap" -name overview -exec sh -c 'echo junk >> "$1"' _ {} \;
+find "$HOME/.cache/codepeek" -name overview -exec sh -c 'echo junk >> "$1"' _ {} \;
 check "overview rebuilds a damaged pack" ' helper 4  packages/lib/src/index.ts:1' "$("$BIN" overview | grep ' helper ')"
 check "overview PATH scopes" '2 source files under apps/api/: ts 2' "$(cd apps && "$BIN" overview api | head -1)"
 check "overview of an unknown folder" 1 "$("$BIN" overview nope >/dev/null 2>&1; echo $?)"

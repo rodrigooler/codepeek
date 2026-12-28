@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // Migration files read as text and folded in order: no SQL is run, no database is contacted.
 // Plain SQL (hand-written or drizzle-kit) under a `migrations` directory, and the `query("..")`
@@ -896,7 +896,7 @@ priv fn read_migration(mut s: Schema, top: str, m: Mig, shown: str) -> bool need
     true
 }
 
-/// `codemap migrations [PATH]`: each file in order, the tables it touches and what is risky in it.
+/// `codepeek migrations [PATH]`: each file in order, the tables it touches and what is risky in it.
 pub fn migrations(top: str, prefix: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let dir = ""
     let s = schema_new()
@@ -1071,7 +1071,7 @@ priv fn column_row(c: Col) -> str {
 
 priv fn about(schema: str, want: str) -> bool { schema == want || schema.ends_with(".$want") }
 
-/// `codemap table NAME [PATH]`. False when neither migrations nor code know the name.
+/// `codepeek table NAME [PATH]`. False when neither migrations nor code know the name.
 pub fn table(top: str, prefix: str, name: str, path: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let files = migration_files(top, path)?
     let want = lower(name)
@@ -1123,7 +1123,7 @@ pub fn table(top: str, prefix: str, name: str, path: str, mut out: std.bytes.Byt
             if !row.is_empty() { out.push_str("$row\n") }
             if mine.len() > 0 { out.push_str("not interpreted, mentions $want:\n") }
             for m in mine { out.push_str(m) }
-            if other > 0 { out.push_str("$other other statements here were not interpreted; `codemap migrations` lists them with `?`\n") }
+            if other > 0 { out.push_str("$other other statements here were not interpreted; `codepeek migrations` lists them with `?`\n") }
             for u in s.unread { out.push_str("not read: ${u.at} ${u.text}\n") }
         }
     }

@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // `overview`: one page about the repo. Each blob is reduced to its imports and call counts, kept in one
 // pack file per repository, so a warm run reads one file instead of one cache entry per source file.
@@ -169,7 +169,7 @@ priv fn fold(mut t: Totals, repo: Repo, e: Engine, top: str, pack_path: str, par
         if done[i] { continue }
         let x = try { extract(e, top, FileRef { path: repo.files[i].path.clone(), blob: repo.blobs[i].clone() })? } catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("codemap: ${repo.files[i].path}: cannot read: $kind")
+                std.sys.Stdio.eprintln("codepeek: ${repo.files[i].path}: cannot read: $kind")
                 continue
             },
             std.Malformed => continue,
@@ -190,7 +190,7 @@ priv fn fold(mut t: Totals, repo: Repo, e: Engine, top: str, pack_path: str, par
         std.sys.Fs.make_dir_all(std.path.parent(pack_path)?)?
         std.sys.Fs.write_atomic(pack_path, kept.view_of())?
     } catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("codemap: overview cache not written: $kind"),
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("codepeek: overview cache not written: $kind"),
         std.NotFound => {},
     }
 }
@@ -524,9 +524,9 @@ pub fn overview(e: Engine, top: str, prefix: str, cache: str, path: str, move li
         }
     }
 
-    if route_total > 0 { out.push_str("== routes: $route_total (per part above; list with `codemap routes`)\n") }
+    if route_total > 0 { out.push_str("== routes: $route_total (per part above; list with `codepeek routes`)\n") }
     for c in table_counts(top, scope)? {
-        out.push_str("== tables: ${c.n} after folding ${relative(prefix, c.name)} (`codemap table NAME`)\n")
+        out.push_str("== tables: ${c.n} after folding ${relative(prefix, c.name)} (`codepeek table NAME`)\n")
     }
 
     most_called(mut repo, e, top, t.calls, part.view_of(), scoped.view_of(), importers, if detail { 25 } else { 12 }, mut out)

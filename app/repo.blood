@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // The files of one checkout with their records, and which definition an import points at.
 
@@ -43,11 +43,11 @@ pub fn relative(prefix: str, path: str) -> str {
 pub fn read_file(e: Engine, top: str, prefix: str, f: FileRef) -> Option<File> needs { std.sys.Fs, std.sys.Stdio } {
     let x = try { extract(e, top, f)? } catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("codemap: ${f.path}: cannot read: $kind")
+            std.sys.Stdio.eprintln("codepeek: ${f.path}: cannot read: $kind")
             return .None
         },
         std.Malformed => {
-            std.sys.Stdio.eprintln("codemap: ${f.path}: skipped, not valid UTF-8")
+            std.sys.Stdio.eprintln("codepeek: ${f.path}: skipped, not valid UTF-8")
             return .None
         },
     }
@@ -94,7 +94,7 @@ priv fn index_missing(e: Engine, top: str, mut files: Vec<FileRef>, mut idx: Ind
         if !docs.contains(key.clone()) && queued.insert(key) { todo.push(i) }
     }
     if todo.len() == 0 { return }
-    if todo.len() > 5000 { std.sys.Stdio.eprintln("codemap: indexing ${todo.len()} files") }
+    if todo.len() > 5000 { std.sys.Stdio.eprintln("codepeek: indexing ${todo.len()} files") }
     let batch = batch_new()
     for i in todo {
         let path = files[i].path.clone()
@@ -243,7 +243,7 @@ pub fn open_repo(e: Engine, top: str, prefix: str, index_dir: str, name: str, mo
         })
         let bad = if key.is_empty() || !holds { 0 } else { docs.lookup(key) ?? 0 }
         if bad == SKIPPED {
-            std.sys.Stdio.eprintln("codemap: ${f.path}: skipped, not valid UTF-8")
+            std.sys.Stdio.eprintln("codepeek: ${f.path}: skipped, not valid UTF-8")
             continue
         }
         let file = File { path: f.path.clone(), shown: relative(prefix, f.path), recs: [], bad }
@@ -378,5 +378,5 @@ pub fn approximate(files: [File], top: str, name: str, out: str) -> str needs { 
     }
     if hit.len() == 0 { return "" }
     let more = if hit.len() > 5 { " +${hit.len() - 5} more" } else { "" }
-    "codemap: approximate (parse errors): ${std.text.join(hit.slice(0, std.num.min(hit.len(), 5)), ", ")}$more"
+    "codepeek: approximate (parse errors): ${std.text.join(hit.slice(0, std.num.min(hit.len(), 5)), ", ")}$more"
 }

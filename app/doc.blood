@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // Text and config files: headings and key paths, read from the file on each run (never cached or
 // indexed). `of` is "" for what `outline` lists, "deep" for keys below the top.

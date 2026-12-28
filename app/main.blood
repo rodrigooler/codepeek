@@ -1,18 +1,18 @@
-namespace codemap
+namespace codepeek
 
 priv const HELP: str = """
-    usage: codemap def NAME [PATH]                  path:line-end kind name
-           codemap show NAME [PATH]                 source of each definition; NAME may be "METHOD /path"
-           codemap outline FILE                     line-end kind name, nested
-           codemap callers NAME [PATH] [--depth N]  path:line enclosing_function
-           codemap callees NAME [PATH]              what NAME calls: line callee path:line of the callee
-           codemap search PATTERN [PATH]            git grep -E matches with their enclosing symbol
-           codemap impact [BASE] [--depth N]        symbols changed since BASE (default HEAD) and their callers
-           codemap overview [PATH]                  one page: parts, imports, entry points, routes, tables, calls
-           codemap routes [PATTERN]                 METHOD /path  file:line  handler
-           codemap ask "TEXT" [PATH]                10 definitions closest in meaning (local embeddings)
-           codemap table NAME [PATH]                columns, indexes, constraints folded from migrations, then code
-           codemap migrations [PATH]                migration files in order: tables, `!` risks, `?` unread
+    usage: codepeek def NAME [PATH]                  path:line-end kind name
+           codepeek show NAME [PATH]                 source of each definition; NAME may be "METHOD /path"
+           codepeek outline FILE                     line-end kind name, nested
+           codepeek callers NAME [PATH] [--depth N]  path:line enclosing_function
+           codepeek callees NAME [PATH]              what NAME calls: line callee path:line of the callee
+           codepeek search PATTERN [PATH]            git grep -E matches with their enclosing symbol
+           codepeek impact [BASE] [--depth N]        symbols changed since BASE (default HEAD) and their callers
+           codepeek overview [PATH]                  one page: parts, imports, entry points, routes, tables, calls
+           codepeek routes [PATTERN]                 METHOD /path  file:line  handler
+           codepeek ask "TEXT" [PATH]                10 definitions closest in meaning (local embeddings)
+           codepeek table NAME [PATH]                columns, indexes, constraints folded from migrations, then code
+           codepeek migrations [PATH]                migration files in order: tables, `!` risks, `?` unread
 
     Searches .ts, .tsx, .js, .jsx, .mjs, .cjs, .rs, .res, .resi, .c, .h and .blood files of the current git repo (tracked and untracked,
     ignored excluded); also .go, .java, .py, .sh, .bash, .zsh, .sql, *.mk and Makefile. search covers every
@@ -35,7 +35,7 @@ priv const HELP: str = """
     overview takes a folder (from the current one); parts are packages, else folders. Call counts and
     definition lookups are by name only; C includes and Rust `use` are not read.
     routes reads Hono, Elysia, Express, NestJS, Next.js app router and axum; test files are left out.
-    ask needs the llama-server socket ($$CODEMAP_EMBED_SOCK, else ~/.local/share/codemap/embed.sock) and
+    ask needs the llama-server socket ($$CODEPEEK_EMBED_SOCK, else ~/.local/share/codepeek/embed.sock) and
     indexes on first use; code is sent to nothing else.
     """
 
@@ -200,7 +200,7 @@ pub fn extract(e: Engine, top: str, f: FileRef) -> Extract needs { std.sys.Fs, s
         std.sys.Fs.make_dir_all("${e.cache}/$lang/${blob[0..2]}")?
         std.sys.Fs.write_atomic(path, entry.view_of())?
     } catch {
-        err => std.sys.Stdio.eprintln("codemap: cache not written: $err"),
+        err => std.sys.Stdio.eprintln("codepeek: cache not written: $err"),
     }
     x
 }
@@ -217,7 +217,7 @@ priv fn unparsed(repo: Repo) -> Vec<File> {
 priv fn nothing(repo: Repo, cmd: str, name: str, path: str) -> str {
     if !path.is_empty() && !(repo.files.view_of().any { f => f.path.contains(path) }) { return "$path matches no source file" }
     if cmd == "ask" { return "nothing to rank" }
-    if is_route(name) && (cmd == "show" || cmd == "callees") { return "no route $name (see codemap routes)" }
+    if is_route(name) && (cmd == "show" || cmd == "callees") { return "no route $name (see codepeek routes)" }
     let kind = ""
     let here = false
     for f in repo.files {
@@ -233,26 +233,26 @@ priv fn nothing(repo: Repo, cmd: str, name: str, path: str) -> str {
     if cmd == "callees" { return "$name calls nothing" }
     let types: Vec<str> = ["type", "interface", "struct", "enum", "trait", "union"]
     let type_like = types.contains(kind.clone())
-    if type_like { "no calls of $name ($name is a $kind; try codemap search $name)" } else { "no calls of $name found" }
+    if type_like { "no calls of $name ($name is a $kind; try codepeek search $name)" } else { "no calls of $name found" }
 }
 
 pub fn main() -> u8 needs { std.os.Libc } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try { run()? } catch {
             std.sys.Nonzero { output } => {
-                std.sys.Stdio.eprintln("codemap: ${output.stderr.trim()}")
+                std.sys.Stdio.eprintln("codepeek: ${output.stderr.trim()}")
                 2
             },
             std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("codemap: $path: $kind")
+                std.sys.Stdio.eprintln("codepeek: $path: $kind")
                 2
             },
             std.Malformed => {
-                std.sys.Stdio.eprintln("codemap: output of git is not UTF-8")
+                std.sys.Stdio.eprintln("codepeek: output of git is not UTF-8")
                 2
             },
             tree_sitter.BadTable | tree_sitter.BadQuery => {
-                std.sys.Stdio.eprintln("codemap: built-in grammar is broken; rebuild with build.sh")
+                std.sys.Stdio.eprintln("codepeek: built-in grammar is broken; rebuild with build.sh")
                 2
             },
         }
@@ -288,7 +288,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
             std.sys.Stdio.write_out(std.bytes.of_str(HELP).view_of())?
             return 0
         } else {
-            std.sys.Stdio.eprintln("codemap: unknown flag $a (see codemap --help; put `--` before a PATTERN starting with `-`)")
+            std.sys.Stdio.eprintln("codepeek: unknown flag $a (see codepeek --help; put `--` before a PATTERN starting with `-`)")
             return 2
         }
     }
@@ -298,7 +298,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
     let known = cmd == "def" || cmd == "show" || cmd == "outline" || cmd == "callers" || cmd == "callees" || cmd == "search" || cmd == "impact" || cmd == "routes" || cmd == "ask" || cmd == "table" || cmd == "migrations" || cmd == "overview"
     let extra = args.len() > 3 || (args.len() > 2 && (cmd == "outline" || cmd == "impact" || cmd == "overview")) || (args.len() > 2 && (cmd == "routes" || cmd == "migrations"))
     if known && (deep && cmd != "callers" && cmd != "impact" || no_tests && cmd != "callers" && cmd != "search" && cmd != "impact") {
-        std.sys.Stdio.eprintln("codemap: $cmd does not take ${if deep { "--depth" } else { "--no-tests" }}")
+        std.sys.Stdio.eprintln("codepeek: $cmd does not take ${if deep { "--depth" } else { "--no-tests" }}")
         return 2
     }
     if !known || depth == 0 || extra || (cmd != "impact" && cmd != "routes" && cmd != "migrations" && cmd != "overview" && arg.is_empty()) {
@@ -319,13 +319,13 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
         let text = std.bytes.Bytes.new()
         if cmd == "table" {
             if !table(top, prefix, arg, path, mut text)? {
-                std.sys.Stdio.eprintln("codemap: no table $arg in the migrations or the code")
+                std.sys.Stdio.eprintln("codepeek: no table $arg in the migrations or the code")
                 return 1
             }
         } else {
             migrations(top, prefix, arg, mut text)?
             if text.len() == 0 {
-                std.sys.Stdio.eprintln("codemap: no migration files (a `migrations` directory with .sql or TypeORM files)")
+                std.sys.Stdio.eprintln("codepeek: no migration files (a `migrations` directory with .sql or TypeORM files)")
                 return 1
             }
         }
@@ -334,11 +334,11 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
     }
     let home = std.sys.Env.var("HOME") ?? ""
     if home.is_empty() {
-        std.sys.Stdio.eprintln("codemap: HOME is not set")
+        std.sys.Stdio.eprintln("codepeek: HOME is not set")
         return 2
     }
     let engine = Engine {
-        cache: "$home/.cache/blood-codemap/$BUILD_ID",
+        cache: "$home/.cache/codepeek/$BUILD_ID",
         ts: Grammar.open("typescript", false)?,
         tsx: Grammar.open("tsx", true)?,
         rust: Grammar.open("rust", false)?,
@@ -362,7 +362,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
         // checked before the repo is read, so a dead server fails at once
         let sock = socket_path(home)
         let .Some(model) = model_of(sock) else {
-            std.sys.Stdio.eprintln("codemap: embedding server not reachable at $sock (set CODEMAP_EMBED_SOCK to a llama-server socket)")
+            std.sys.Stdio.eprintln("codepeek: embedding server not reachable at $sock (set CODEPEEK_EMBED_SOCK to a llama-server socket)")
             return 3
         }
         let repo = load_repo(engine, top, prefix, "", listing(git_program())?)?
@@ -372,7 +372,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
     } else if cmd == "outline" {
         let full = if arg.starts_with("$top/") { arg[top.len() + 1..arg.len()].clone() } else { std.path.normalize("$prefix$arg") }
         if is_secret(full) {
-            std.sys.Stdio.eprintln("codemap: $arg: env file, not read (it may hold secrets)")
+            std.sys.Stdio.eprintln("codepeek: $arg: env file, not read (it may hold secrets)")
             return 1
         }
         if !doc_of(full).is_empty() {
@@ -382,7 +382,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
             }
             outline([File { path: full.clone(), shown: full.clone(), recs: listed, bad: 0 }], mut out)
             if out.len() == 0 {
-                std.sys.Stdio.eprintln("codemap: no sections in $arg")
+                std.sys.Stdio.eprintln("codepeek: no sections in $arg")
                 return 1
             }
             std.sys.Stdio.write_out(scrub_all(out).view_of())?
@@ -390,7 +390,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
         }
         let repo = load_repo(engine, top, prefix, full, move files)?
         if repo.files.len() == 0 {
-            std.sys.Stdio.eprintln("codemap: $arg: not a source, text or config file of this repo")
+            std.sys.Stdio.eprintln("codepeek: $arg: not a source, text or config file of this repo")
             return 1
         }
         outline(repo.files.view_of(), mut out)
@@ -454,7 +454,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
     let note = approximate(shaky.view_of(), top, asked, text)
     if !note.is_empty() { std.sys.Stdio.eprintln(note) }
     if !missing.is_empty() {
-        std.sys.Stdio.eprintln("codemap: $missing")
+        std.sys.Stdio.eprintln("codepeek: $missing")
         status = 1
     }
     std.sys.Stdio.write_out(scrub_all(out).view_of())?

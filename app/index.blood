@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 // The inverted index: which blobs mention or define a name, so a query loads only those files.
 // One directory per repository (shared by its worktrees) of immutable segments. A blob no readable
@@ -69,7 +69,7 @@ pub fn index_load(dir: str) -> Index needs { std.sys.Fs, std.sys.Stdio } {
         if segment(path, data) is .Some(s) {
             idx.segments.push(s)
         } else {
-            std.sys.Stdio.eprintln("codemap: damaged index segment, rebuilding")
+            std.sys.Stdio.eprintln("codepeek: damaged index segment, rebuilding")
             try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
         }
     }
@@ -267,7 +267,7 @@ priv fn put_segment(mut idx: Index, docs: [u8], ndocs: u64, move w: Writer) need
         std.sys.Fs.make_dir_all(idx.dir)?
         std.sys.Fs.write_atomic(path, out.view_of())?
     } catch {
-        err => std.sys.Stdio.eprintln("codemap: index not written: $err"),
+        err => std.sys.Stdio.eprintln("codepeek: index not written: $err"),
     }
     let data = std.bytes.Bytes.into_vec(out)
     if segment(path, data) is .Some(s) { idx.segments.push(s) }

@@ -1,22 +1,22 @@
-# blood-codemap
+# codepeek
 
 Code lookups for coding agents, in few bytes: definitions, source, outlines, callers, text search and
 diff impact,
 HTTP routes and search by meaning.
 
 ```sh
-./build.sh      # needs Blood 0.0.22 (BLOOD=/path/to/blood to override); writes bin/codemap
+./build.sh      # needs Blood 0.0.22 (BLOOD=/path/to/blood to override); writes bin/codepeek
 ./test.sh       # end-to-end, in temp dirs
-codemap overview [PATH]                  # one page to read before changing code (6 KB at most)
-codemap def NAME [PATH]                  # path:line-end kind name
-codemap show NAME [PATH]                 # source of each definition (300 lines in all); NAME may be "POST /x"
-codemap outline FILE                     # line-end kind name, nested
-codemap callers NAME [PATH] [--depth N]  # path:line enclosing_function
-codemap callees NAME [PATH]              # what NAME (or "METHOD /path") calls: line callee path:line
-codemap search PATTERN [PATH]            # git grep -E, each match with its enclosing symbol (60 matches)
-codemap impact [BASE] [--depth N]        # symbols changed since BASE (default HEAD) and their callers
-codemap routes [PATTERN]                 # METHOD /path  file:line  handler (600 rows)
-codemap ask "TEXT" [PATH]                # 10 definitions closest in meaning, Portuguese or English
+codepeek overview [PATH]                  # one page to read before changing code (6 KB at most)
+codepeek def NAME [PATH]                  # path:line-end kind name
+codepeek show NAME [PATH]                 # source of each definition (300 lines in all); NAME may be "POST /x"
+codepeek outline FILE                     # line-end kind name, nested
+codepeek callers NAME [PATH] [--depth N]  # path:line enclosing_function
+codepeek callees NAME [PATH]              # what NAME (or "METHOD /path") calls: line callee path:line
+codepeek search PATTERN [PATH]            # git grep -E, each match with its enclosing symbol (60 matches)
+codepeek impact [BASE] [--depth N]        # symbols changed since BASE (default HEAD) and their callers
+codepeek routes [PATTERN]                 # METHOD /path  file:line  handler (600 rows)
+codepeek ask "TEXT" [PATH]                # 10 definitions closest in meaning, Portuguese or English
 ```
 
 Run it from any directory inside a git repo. It reads tracked and untracked files (ignored ones
@@ -131,15 +131,15 @@ Read from tokens, on each run across the whole repo. Test files are left out.
 
 One vector per definition (name, leading comment, first 12 lines, cut at 1600 bytes) from the
 llama-server you run yourself (tested with EmbeddingGemma-300M) on a unix socket,
-`~/.local/share/codemap/embed.sock` (`CODEMAP_EMBED_SOCK` overrides). A unix socket cannot leave the
+`~/.local/share/codepeek/embed.sock` (`CODEPEEK_EMBED_SOCK` overrides). A unix socket cannot leave the
 machine. The first `ask` indexes, one request at a time, with progress on stderr; a stopped run resumes.
-Vectors are cached per git blob, model and build, so worktrees share them and a rebuild of codemap
+Vectors are cached per git blob, model and build, so worktrees share them and a rebuild of codepeek
 re-indexes. Exit 3 when the server is down. Tests, `*.gen.*` and `.d.ts` are not indexed. Ranking is
 meaning only: for a known identifier, `def` or `search` is better.
 
 ## Cache
 
-`~/.cache/blood-codemap/<build>/<lang>/`, one entry per git blob id, shared by every checkout and
+`~/.cache/codepeek/<build>/<lang>/`, one entry per git blob id, shared by every checkout and
 worktree. `<build>` hashes the extractor sources and grammars, so a rebuild with changes starts fresh.
 Nothing prunes old entries; deleting the directory is always safe. Files rewritten by git filters
 (CRLF, LFS) are re-parsed on every run.
@@ -167,7 +167,7 @@ one is reported and rebuilt. `outline`, `search` and `ask` do not use it. Text a
 
 ## Tables and migrations
 
-`codemap table NAME [PATH]` shows a table's current columns, indexes and constraints, the migrations that
-changed it and the code that uses it. `codemap migrations [PATH]` lists each file with its tables, `!`
+`codepeek table NAME [PATH]` shows a table's current columns, indexes and constraints, the migrations that
+changed it and the code that uses it. `codepeek migrations [PATH]` lists each file with its tables, `!`
 risks and `?` statements it could not read. Files are read as text: no SQL runs and no database is
 contacted. Order follows `atlas.sum` when present, otherwise the file number.

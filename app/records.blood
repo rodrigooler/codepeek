@@ -1,4 +1,4 @@
-namespace codemap
+namespace codepeek
 
 /// One definition (`D`), bare call (`C`), member call (`M`), `this.`/`self.` call to a method of the enclosing class or impl (`S`) or import binding (`I`).
 /// `info` is the kind for a definition, the enclosing function for a call, `imported specifier` for an import.
