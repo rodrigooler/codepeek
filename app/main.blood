@@ -11,6 +11,7 @@ priv const HELP: str = """
            codepeek overview [PATH]                  one page: parts, imports, entry points, routes, tables, calls
            codepeek routes [PATTERN]                 METHOD /path  file:line  handler
            codepeek ask "TEXT" [PATH]                10 definitions closest in meaning (local embeddings)
+           codepeek task "DESCRIPTION" [PATH]        10 files a change is likely to edit, with symbols
            codepeek table NAME [PATH]                columns, indexes, constraints folded from migrations, then code
            codepeek migrations [PATH]                migration files in order: tables, `!` risks, `?` unread
 
@@ -35,6 +36,8 @@ priv const HELP: str = """
     overview takes a folder (from the current one); parts are packages, else folders. Call counts and
     definition lookups are by name only; C includes and Rust `use` are not read.
     routes reads Hono, Elysia, Express, NestJS, Next.js app router and axum; test files are left out.
+    task takes a change in plain words (Portuguese or English) and ranks files by words in paths, names and
+    text, by git history and, when the embedding server is up and `ask` has indexed, by meaning. 3 KB at most.
     ask needs the llama-server socket ($$CODEPEEK_EMBED_SOCK, else ~/.local/share/codepeek/embed.sock) and
     indexes on first use; code is sent to nothing else.
     """
@@ -295,7 +298,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
     let cmd = if args.len() > 0 { args[0].clone() } else { "" }
     let arg = if args.len() > 1 { args[1].clone() } else { "" }
     let path = if args.len() > 2 { args[2].clone() } else { "" }
-    let known = cmd == "def" || cmd == "show" || cmd == "outline" || cmd == "callers" || cmd == "callees" || cmd == "search" || cmd == "impact" || cmd == "routes" || cmd == "ask" || cmd == "table" || cmd == "migrations" || cmd == "overview"
+    let known = cmd == "def" || cmd == "show" || cmd == "outline" || cmd == "callers" || cmd == "callees" || cmd == "search" || cmd == "impact" || cmd == "routes" || cmd == "ask" || cmd == "task" || cmd == "table" || cmd == "migrations" || cmd == "overview"
     let extra = args.len() > 3 || (args.len() > 2 && (cmd == "outline" || cmd == "impact" || cmd == "overview")) || (args.len() > 2 && (cmd == "routes" || cmd == "migrations"))
     if known && (deep && cmd != "callers" && cmd != "impact" || no_tests && cmd != "callers" && cmd != "search" && cmd != "impact") {
         std.sys.Stdio.eprintln("codepeek: $cmd does not take ${if deep { "--depth" } else { "--no-tests" }}")
@@ -306,7 +309,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
         return 2
     }
     // the git runs are most of a warm query, so rev-parse overlaps the listing where one is needed
-    let listed = cmd == "overview" || cmd == "def" || cmd == "show" || cmd == "callers" || cmd == "callees" || cmd == "impact" || cmd == "routes" || cmd == "outline" && doc_of(arg).is_empty()
+    let listed = cmd == "overview" || cmd == "def" || cmd == "show" || cmd == "callers" || cmd == "callees" || cmd == "impact" || cmd == "routes" || cmd == "task" || cmd == "outline" && doc_of(arg).is_empty()
     let program = git_program()
     let (found_at, files) = all {
         run_git(program.clone(), "", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--show-prefix", "--git-common-dir"])?,
@@ -369,6 +372,12 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
         status = ask(repo, top, engine.cache, sock, model, arg, path, mut out)?
         if status == 0 && out.len() == 0 { missing = nothing(repo, cmd, arg, path) }
         shaky = unparsed(repo)
+    } else if cmd == "task" {
+        let index_dir = "${engine.cache}/idx/${std.hash.xxh64(std.bytes.of_str(where[2]).view_of(), 0)}"
+        let repo = open_repo(engine, top, prefix, index_dir, "", move files)?
+        let (why, note) = task(mut repo, engine, top, home, arg, path, mut out)?
+        missing = why
+        if !note.is_empty() { std.sys.Stdio.eprintln(note) }
     } else if cmd == "outline" {
         let full = if arg.starts_with("$top/") { arg[top.len() + 1..arg.len()].clone() } else { std.path.normalize("$prefix$arg") }
         if is_secret(full) {
@@ -421,7 +430,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
             show(mut repo, engine, top, arg, path, mut out)?
             if out.len() == 0 && !is_route(arg) { show_docs(top, prefix, arg, path, mut out)? }
         } else if cmd == "callers" {
-            found = callers(mut repo, engine, top, arg, path, depth, no_tests, mut out)?
+            found = callers(mut repo, engine, top, arg, path, depth, no_tests, false, mut out)?
         } else if cmd == "callees" {
             found = callees(mut repo, engine, top, arg, path, mut out)?
         } else {
@@ -434,7 +443,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails {
             missing = nothing(repo, cmd, arg, path)
             if no_tests && cmd == "callers" {
                 let all_rows = std.bytes.Bytes.new()
-                if callers(mut repo, engine, top, arg, path, depth, false, mut all_rows)? > 0 { missing = "only test callers of $arg; drop --no-tests" }
+                if callers(mut repo, engine, top, arg, path, depth, false, true, mut all_rows)? > 0 { missing = "only test callers of $arg; drop --no-tests" }
             }
         }
         // a definition or call of the name may hide in a file that did not parse

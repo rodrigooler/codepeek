@@ -24,7 +24,8 @@ Put this block in the instruction file of each agent (paths below):
 Look up code with `codepeek`, run inside the repo, before grep or reading whole files:
 `codepeek def|callers|callees NAME`, `codepeek show NAME`, `codepeek outline FILE`,
 `codepeek search PATTERN [PATH]`, `codepeek impact`, `codepeek routes`, `codepeek table NAME`,
-`codepeek migrations`. In a repo or area you do not know, run `codepeek overview [PATH]` first.
+`codepeek migrations`. Given a change to make and no file named, run `codepeek task "DESCRIPTION"`
+first: it lists the files likely to be edited, which are leads to confirm. In a repo or area you do not know, run `codepeek overview [PATH]` first.
 Treat `ambiguous` and `unsure` rows as leads to confirm in source. An empty result is not proof of absence.
 ```
 

@@ -20,6 +20,7 @@ codepeek search PATTERN [PATH]            # git grep -E, each match with its enc
 codepeek impact [BASE] [--depth N]        # symbols changed since BASE (default HEAD) and their callers
 codepeek routes [PATTERN]                 # METHOD /path  file:line  handler (600 rows)
 codepeek ask "TEXT" [PATH]                # 10 definitions closest in meaning, Portuguese or English
+codepeek task "DESCRIPTION" [PATH]        # 10 files a change is likely to edit, with symbols (3 KB at most)
 ```
 
 Run it from any directory inside a git repo. It reads tracked and untracked files (ignored ones
@@ -139,6 +140,23 @@ machine. The first `ask` indexes, one request at a time, with progress on stderr
 Vectors are cached per git blob, model and build, so worktrees share them and a rebuild of codepeek
 re-indexes. Exit 3 when the server is down. Tests, `*.gen.*` and `.d.ts` are not indexed. Ranking is
 meaning only: for a known identifier, `def` or `search` is better.
+
+## Task
+
+`codepeek task "DESCRIPTION"` takes a change in plain words, such as a commit subject or a ticket, and
+prints up to 10 files to open, each with the signals that put it there, up to three symbols, their
+direct callers (first five files) and test files of the same name. It sums, per file: words shared with
+the path, with definition names and with the text; past commits (of the last 1000) whose message shares
+words; how recently it changed; and, when the embedding server is up, closeness in meaning. It reads
+only vectors `ask` already made, so run `ask` once first. Without the server it still answers.
+
+Measured on 220 `feat`/`fix` commits of two private TypeScript repos (about 1,500 and 400 source
+files), each run at the parent commit with the commit message as the query; weights were chosen on one
+half, the other half (96 commits) is reported. Share of the files a commit modified found in the top
+10: 62% for `task`, 41% for ranking files by the same embeddings alone, 37% for `ask` (its 10
+definitions), 30% for counting grep matches. At least one of them was in the top 5 for 83%, 59%,
+59% and 45%. Commit messages are written after the change, so real task descriptions will do worse,
+and Portuguese task text against English code relies on the meaning signal.
 
 ## Cache
 

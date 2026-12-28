@@ -1,0 +1,471 @@
+namespace codepeek
+
+// `task`: the files a change described in plain words is likely to edit. Five cheap signals, each
+// scaled to 0..1 and summed: words in the path, in definition names and in the text, past commits
+// (their messages and how recent), and meaning when the embedding server has the vectors.
+
+priv const FILES: u64 = 10
+// definition names are read only for the files the other signals put first
+priv const CANDIDATES: u64 = 60
+priv const BUDGET: u64 = 3000
+priv const COMMITS: str = "1000"
+// weights, chosen on real commit history; a change here needs a new measurement
+priv const W_PATH: f64 = 2.0
+priv const W_DEF: f64 = 1.0
+priv const W_TEXT: f64 = 2.0
+priv const W_RECENT: f64 = 0.5
+priv const W_HISTORY: f64 = 1.0
+priv const W_MEANING: f64 = 1.0
+priv const W_TEST: f64 = 0.25
+
+priv const STOP: str = " the and for with from that this not are was were when into only its has have had but all any can one two new now via per out use used using add added adds fix fixed fixes feat make makes made instead before after than then them they their there which while where what will would should could does did done being been also each other more less some such same just still even over under between without within because every never always first last both most must may might our your you de da do das dos em no na nos nas um uma uns umas que para por com sem ao aos se os as ou mas como mais menos quando onde isso esse essa este esta ser foi sao nao ja so pelo pela cada entre depois antes tambem seu sua "
+
+priv struct Cand {
+    file: u64,
+    path: f64,
+    text: f64,
+    def: f64,
+    history: f64,
+    recent: f64,
+    commits: u64,
+    meaning: f64,
+    // index among `definitions` of the one closest in meaning
+    closest: Option<u64>,
+    score: f64,
+}
+
+priv fn unaccent(c: u32) -> u32 {
+    let accented = "áàâãäéèêëíìîïóòôõöúùûüçñÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑ"
+    let plain_letters = std.bytes.of_str("aaaaaeeeeiiiiooooouuuucnaaaaaeeeeiiiiooooouuuucn")
+    if c < 128 { return c }
+    let k: u64 = 0
+    for a in accented.chars() {
+        let x: u32 = a.to_u64().to_u32()
+        if x == c { return plain_letters[k].to_u32() }
+        k += 1
+    }
+    c
+}
+
+priv fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn small(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn keep(word: str, mut out: Vec<str>) {
+    let w = lower(word)
+    if w.len() > 4 && w.ends_with("s") && !w.ends_with("ss") { w = w[0..w.len() - 1].clone() }
+    if w.len() < 3 || STOP.contains(" $w ") || (std.bytes.of_str(w).view_of().all { b => digit(b) }) { return }
+    out.push(w)
+}
+
+/// Lower-case words of `text`: split at anything but a letter or digit, and inside camelCase.
+priv fn tokens(text: str) -> Vec<str> {
+    let plain_text = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        let x = unaccent(c.to_u64().to_u32())
+        plain_text.push_byte(if x < 128 { x.to_u8() } else { ' ' })
+    }
+    let b = plain_text.view_of()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..b.len() + 1 {
+        let here = if i < b.len() { b[i] } else { ' ' }
+        let word = upper(here) || small(here) || digit(here)
+        let prev = if i > 0 { b[i - 1] } else { ' ' }
+        // aB, ABc, a1 and 1a are boundaries
+        let turn = word && i > from && (upper(here) && small(prev) || upper(prev) && upper(here) && i + 1 < b.len() && small(b[i + 1]) || digit(here) != digit(prev))
+        if word && !turn { continue }
+        if i > from { keep(try { std.text.from_utf8_slice(b[from..i])? } catch { std.Malformed => "" }, mut out) }
+        from = if word { i } else { i + 1 }
+    }
+    out
+}
+
+priv fn unique(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for w in words {
+        if seen.insert(w.clone()) { out.push(w.clone()) }
+    }
+    out
+}
+
+/// The query word `q` is `w`, or starts it when long enough to be telling.
+priv fn hits(q: str, w: str) -> bool { w == q || q.len() >= 4 && w.starts_with(q) }
+
+priv fn capital(w: str) -> str {
+    let first = std.bytes.of_str(w)[0]
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if small(first) { first - 32 } else { first })
+    out.push_str(w[1..w.len()])
+    out.to_str() catch { std.Malformed => w.clone() }
+}
+
+priv fn shout(w: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(w) { out.push_byte(if small(c) { c - 32 } else { c }) }
+    out.to_str() catch { std.Malformed => w.clone() }
+}
+
+priv fn rarity(total: u64, holding: u64) -> f64 {
+    std.f64.ln((total + 1).to_f64() / (holding.to_f64() + 0.5))
+}
+
+priv struct Past {
+    // per path: summed message match, recency, commits touching it
+    history: Map<str, f64>,
+    recent: Map<str, f64>,
+    commits: Map<str, u64>,
+}
+
+/// Reads the last commits: files of a commit whose message shares words with the task, and recent ones.
+priv fn history_of(log: str, words: [str], weight: [f64], at: Map<str, u64>) -> Past {
+    let out = Past { history: Map.new(), recent: Map.new(), commits: Map.new() }
+    let said: Vec<Vec<u64>> = []
+    let touched: Vec<Vec<str>> = []
+    let df = Vec.filled<u64>(words.len(), 0)
+    for commit in log.split("\x01") {
+        let parts = commit.split("\0")
+        if parts.len() < 2 { continue }
+        let files: Vec<str> = []
+        for f in parts[1].trim().split("\n") {
+            if !f.is_empty() { files.push(f.clone()) }
+        }
+        // a sweeping commit says nothing about which files belong to a subject
+        if files.len() == 0 || files.len() > 30 { continue }
+        let message = Set.new<str>()
+        for t in tokens(parts[0]) { let _ = message.insert(t.clone()) }
+        let shared: Vec<u64> = []
+        for q in 0..words.len() {
+            if message.contains(words[q].clone()) {
+                shared.push(q)
+                df[q] += 1
+            }
+        }
+        let known: Vec<str> = []
+        for f in files {
+            if at.contains(f.clone()) { known.push(f.clone()) }
+        }
+        said.push(shared)
+        touched.push(known)
+    }
+    for c in 0..said.len() {
+        let s: f64 = 0.0
+        for q in said[c] { s = s + weight[q] * rarity(said.len(), df[q]) }
+        for f in touched[c] {
+            out.commits.insert(f.clone(), (out.commits.lookup(f.clone()) ?? 0) + 1)
+            out.recent.insert(f.clone(), (out.recent.lookup(f.clone()) ?? 0.0) + std.f64.exp(0.0 - c.to_f64() / 50.0))
+            if s > 0.0 { out.history.insert(f.clone(), (out.history.lookup(f.clone()) ?? 0.0) + s * s / std.f64.sqrt(touched[c].len().to_f64())) }
+        }
+    }
+    out
+}
+
+/// Mean of the three definitions of one file closest to the question, and which one is closest.
+priv fn closeness(vectors: [u8], query: [f64]) -> (f64, u64) {
+    let a: f64 = -1.0
+    let b: f64 = -1.0
+    let c: f64 = -1.0
+    let best: u64 = 0
+    let n = vectors.len() / VECTOR
+    for k in 0..n {
+        let cos: f64 = 0.0
+        for d in 0..768 { cos = cos + float(vectors, k * VECTOR + d * 4) * query[d] }
+        if cos > a {
+            c = b
+            b = a
+            a = cos
+            best = k
+        } else if cos > b {
+            c = b
+            b = cos
+        } else if cos > c {
+            c = cos
+        }
+    }
+    let mean = if n >= 3 { (a + b + c) / 3.0 } else if n == 2 { (a + b) / 2.0 } else { a }
+    (mean, best)
+}
+
+/// Adds the meaning signal from vectors `ask` already cached; returns a note when some are missing.
+priv fn meaning(repo: Repo, top: str, cache: str, home: str, question: str, mut cands: Vec<Cand>) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    let sock = socket_path(home)
+    let none = "codepeek: no embedding server, ranked by words and history"
+    let .Some(model) = model_of(sock) else { return none }
+    let .Some(qv) = embed(sock, "task: search result | query: $question") else { return none }
+    let query: Vec<f64> = []
+    for d in 0..768 { query.push(float(qv.view_of(), d * 4)) }
+    let dir = "$cache/emb-${hex(std.crypto.sha1(std.bytes.of_str(model).view_of()))?}"
+    let without: u64 = 0
+    let low: f64 = 1.0
+    for i in 0..cands.len() {
+        let file = cands[i].file
+        let path = repo.files[file].path.clone()
+        let blob = repo.blobs[file].clone()
+        if blob.is_empty() {
+            let src = try { std.sys.Fs.read("$top/$path")? } catch { std.sys.IoError { .. } => continue }
+            blob = blob_id(src.view_of())?
+        }
+        let have: Vec<u8> = try { std.sys.Fs.read("$dir/${language_of(path)}/$blob")? } catch { std.sys.IoError { .. } => Vec.new() }
+        if have.len() < VECTOR {
+            without += 1
+            continue
+        }
+        let (mean, closest) = closeness(have.view_of(), query.view_of())
+        cands[i].meaning = mean
+        cands[i].closest = .Some(closest)
+        low = std.f64.min(low, mean)
+    }
+    // scaled to 0..1 over the files that have it: cosines of code sit in a narrow band
+    let high: f64 = 0.0
+    for i in 0..cands.len() {
+        if cands[i].closest.is_some() { high = std.f64.max(high, cands[i].meaning - low) }
+    }
+    for i in 0..cands.len() {
+        cands[i].meaning = if cands[i].closest.is_some() && high > 0.0 { (cands[i].meaning - low) / high } else { 0.0 }
+    }
+    // files with no definitions never have vectors, so only a mostly empty cache is worth a note
+    if without * 2 > cands.len() { "codepeek: most files have no vectors yet; run `codepeek ask` once to add meaning" } else { "" }
+}
+
+priv fn weighed(c: Cand) -> f64 {
+    W_PATH * c.path + W_DEF * c.def + W_TEXT * c.text + W_RECENT * c.recent + W_HISTORY * c.history + W_MEANING * c.meaning
+}
+
+priv fn by_score(mut cands: Vec<Cand>) {
+    cands.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else if a.file < b.file { Ordering.Less } else if a.file > b.file { Ordering.Greater } else { Ordering.Equal } }
+}
+
+/// The symbols of one file worth opening: the closest in meaning, then those named like the task.
+priv fn symbols(f: File, words: [str], closest: Option<u64>) -> Vec<Rec> {
+    let defs: Vec<Rec> = []
+    for r in f.recs {
+        if r.tag == "D" && r.info != "test" { defs.push(r.clone()) }
+    }
+    let out: Vec<Rec> = []
+    let taken = Set.new<u64>()
+    if closest is .Some(k) && k < defs.len() {
+        out.push(defs[k].clone())
+        let _ = taken.insert(defs[k].line)
+    }
+    let named: Vec<u64> = []
+    for d in defs {
+        let parts = tokens(d.name)
+        let n: u64 = 0
+        for q in words {
+            if (parts.view_of().any { p => hits(q, p) }) { n += 1 }
+        }
+        named.push(n)
+    }
+    let want = words.len()
+    while want > 0 && out.len() < 3 {
+        for k in 0..defs.len() {
+            if out.len() < 3 && named[k] == want && taken.insert(defs[k].line) { out.push(defs[k].clone()) }
+        }
+        want -= 1
+    }
+    out
+}
+
+priv fn file_stem(path: str) -> str {
+    let parts = path.split("/")
+    let name: str = parts[parts.len() - 1].clone()
+    let cut = name.find(".") catch { _ => name.len() }
+    name[0..cut].clone()
+}
+
+/// Up to two test files named after this one.
+priv fn tests_of(repo: Repo, i: u64) -> str {
+    let stem = file_stem(repo.files[i].path)
+    let out: Vec<str> = []
+    if !is_test(repo.files[i].path) && stem != "index" {
+        for f in repo.files {
+            let other = file_stem(f.path)
+            if out.len() < 2 && is_test(f.path) && (other == stem || other == "${stem}_test" || other == "${stem}_tests" || other == "test_$stem") { out.push(f.shown.clone()) }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+/// The first direct callers `callers` can place; ambiguous and test ones are left out.
+priv fn callers_of(mut repo: Repo, e: Engine, top: str, i: u64, r: Rec) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let rows = std.bytes.Bytes.new()
+    let parts = r.name.split(".")
+    let name: str = parts[parts.len() - 1].clone()
+    let at = "${repo.files[i].path}:${r.line}"
+    let _ = callers(mut repo, e, top, name, at, 1, true, true, mut rows)?
+    let text = try { std.text.from_utf8_slice(rows.view_of())? } catch { std.Malformed => "" }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("== ambiguous") { break }
+        if line.starts_with("== ") || line.starts_with("tests (") || line.is_empty() { continue }
+        if out.len() < 3 { out.push(line.clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Why nothing came out, when nothing did. The second string is a note for stderr.
+pub fn task(mut repo: Repo, e: Engine, top: str, home: str, description: str, path: str, mut out: std.bytes.Bytes) -> (str, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let lines = description.split("\n")
+    let subject = tokens(lines[0])
+    let words = unique(tokens(description).view_of())
+    // shortcut: a very long description is cut at 60 words
+    if words.len() > 60 { words = words.slice(0, 60) }
+    if words.len() == 0 { return ("no words to search for in the description", "") }
+    let weight: Vec<f64> = []
+    for w in words { weight.push(if subject.contains(w.clone()) { 2.0 } else { 1.0 }) }
+
+    let cands: Vec<Cand> = []
+    for i in 0..repo.files.len() {
+        let p = repo.files[i].path.clone()
+        if !p.contains(path) || p.ends_with(".d.ts") || p.contains(".gen.") || p.contains(".min.") { continue }
+        cands.push(Cand { file: i, path: 0.0, text: 0.0, def: 0.0, history: 0.0, recent: 0.0, commits: 0, meaning: 0.0, closest: .None, score: 0.0 })
+    }
+    if cands.len() == 0 { return ("$path matches no source file", "") }
+
+    let parts: Vec<Set<str>> = []
+    for c in cands {
+        let set = Set.new<str>()
+        for t in tokens(repo.files[c.file].path) { let _ = set.insert(t.clone()) }
+        parts.push(set)
+    }
+    // files the index cannot answer for are read here, lower-cased
+    let unindexed = Map.new<u64, str>()
+    for c in cands {
+        if !repo.blobs[c.file].is_empty() { continue }
+        let text = try { std.sys.Fs.read_text("$top/${repo.files[c.file].path}")? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed => continue,
+        }
+        unindexed.insert(c.file, lower(text))
+    }
+    let idf: Vec<f64> = []
+    for q in 0..words.len() {
+        let w = words[q].clone()
+        let named: Vec<u64> = []
+        for k in 0..cands.len() {
+            if (parts[k].items_view().any { p => hits(w, p) }) { named.push(k) }
+        }
+        for k in named { cands[k].path = cands[k].path + weight[q] * rarity(cands.len(), named.len()) }
+        let keys = index_find(repo.idx, w, false)
+        let other = index_find(repo.idx, capital(w), false)
+        let loud = index_find(repo.idx, shout(w), false)
+        let holding: Vec<u64> = []
+        for k in 0..cands.len() {
+            let i = cands[k].file
+            let held = if repo.blobs[i].is_empty() {
+                if unindexed.get_view(i) is .Some(text) { text.contains(w) } else { false }
+            } else {
+                let key = doc_key(language_of(repo.files[i].path), repo.blobs[i])
+                keys.contains(key.clone()) || other.contains(key.clone()) || loud.contains(key)
+            }
+            if held { holding.push(k) }
+        }
+        let rare = rarity(cands.len(), holding.len())
+        idf.push(rare)
+        for k in holding { cands[k].text = cands[k].text + weight[q] * rare }
+    }
+    // a long file holds more words by chance
+    for k in 0..cands.len() {
+        if cands[k].text == 0.0 { continue }
+        let size = try { std.sys.Fs.lstat("$top/${repo.files[cands[k].file].path}")?.len } catch { std.sys.IoError { .. } => 0 }
+        cands[k].text = cands[k].text / (1.0 + std.f64.ln(1.0 + size.to_f64() / 4000.0))
+    }
+
+    let log = try { git(top, ["log", "--no-merges", "--no-renames", "-n", COMMITS, "--format=%x01%s %b%x00", "--name-only"])? } catch { std.sys.Nonzero { .. } => "", std.sys.IoError { .. } => "" }
+    let history = history_of(log, words.view_of(), weight.view_of(), repo.at)
+    for k in 0..cands.len() {
+        let p = repo.files[cands[k].file].path.clone()
+        cands[k].commits = history.commits.lookup(p.clone()) ?? 0
+        cands[k].recent = history.recent.lookup(p.clone()) ?? 0.0
+        // a file in every commit matches every message
+        cands[k].history = (history.history.lookup(p) ?? 0.0) / std.f64.sqrt((cands[k].commits + 1).to_f64())
+    }
+    let note = meaning(repo, top, e.cache, home, description, mut cands)?
+
+    let max_path: f64 = 0.0
+    let max_text: f64 = 0.0
+    let max_history: f64 = 0.0
+    let max_recent: f64 = 0.0
+    for c in cands {
+        max_path = std.f64.max(max_path, c.path)
+        max_text = std.f64.max(max_text, c.text)
+        max_history = std.f64.max(max_history, c.history)
+        max_recent = std.f64.max(max_recent, c.recent)
+    }
+    for k in 0..cands.len() {
+        if max_path > 0.0 { cands[k].path = cands[k].path / max_path }
+        if max_text > 0.0 { cands[k].text = cands[k].text / max_text }
+        if max_history > 0.0 { cands[k].history = cands[k].history / max_history }
+        if max_recent > 0.0 { cands[k].recent = cands[k].recent / max_recent }
+        let extra = if is_test(repo.files[cands[k].file].path) { W_TEST } else { 0.0 }
+        cands[k].score = weighed(cands[k]) + extra
+    }
+    by_score(mut cands)
+
+    let want = Vec.filled<bool>(repo.files.len(), false)
+    for k in 0..std.num.min(cands.len(), CANDIDATES) { want[cands[k].file] = true }
+    load_files(mut repo, e, top, want.view_of())
+    let max_def: f64 = 0.0
+    for k in 0..std.num.min(cands.len(), CANDIDATES) {
+        let named = Set.new<str>()
+        for r in repo.files[cands[k].file].recs {
+            if r.tag != "D" { continue }
+            for t in tokens(r.name) { let _ = named.insert(t.clone()) }
+        }
+        for q in 0..words.len() {
+            if named.contains(words[q].clone()) { cands[k].def = cands[k].def + weight[q] * idf[q] }
+        }
+        max_def = std.f64.max(max_def, cands[k].def)
+    }
+    if max_def > 0.0 {
+        for k in 0..std.num.min(cands.len(), CANDIDATES) {
+            cands[k].score = cands[k].score + W_DEF * cands[k].def / max_def
+            cands[k].def = cands[k].def / max_def
+        }
+    }
+    by_score(mut cands)
+
+    let shown: u64 = 0
+    while shown < std.num.min(cands.len(), FILES) && cands[shown].score > 0.0 { shown += 1 }
+    if shown == 0 { return ("no file matches the description", note) }
+    let heads: Vec<str> = []
+    let left: u64 = 0
+    for k in 0..shown {
+        let c = cands[k]
+        let why: Vec<str> = []
+        let in_path: Vec<str> = []
+        for q in words {
+            if in_path.len() < 3 && (tokens(repo.files[c.file].path).view_of().any { p => hits(q, p) }) { in_path.push(q.clone()) }
+        }
+        if in_path.len() > 0 { why.push("path ${std.text.join(in_path, ",")}") }
+        if c.text >= 0.3 { why.push("text") }
+        if c.history >= 0.2 { why.push("past commits") }
+        if c.meaning >= 0.6 { why.push("meaning") }
+        if why.len() == 0 { why.push(if c.recent > 0.0 { "recently changed" } else { "weak" }) }
+        let head = "${repo.files[c.file].shown}  [${std.text.join(why, "; ")}]\n"
+        left += head.len()
+        heads.push(head)
+    }
+    // every path is printed; details go to the best files until the budget is spent
+    for k in 0..shown {
+        let i = cands[k].file
+        left -= heads[k].len()
+        out.push_str(heads[k])
+        let picked = symbols(repo.files[i], words.view_of(), cands[k].closest)
+        let block = ""
+        if picked.len() > 0 {
+            let at: Vec<str> = []
+            for r in picked { at.push("${r.line} ${r.name}") }
+            block.push("  ${std.text.join(at, ", ")}\n")
+            if k < 5 {
+                let from = callers_of(mut repo, e, top, i, picked[0])?
+                if !from.is_empty() { block.push("  callers of ${picked[0].name}: $from\n") }
+            }
+        }
+        let tests = tests_of(repo, i)
+        if !tests.is_empty() { block.push("  tests: $tests\n") }
+        if out.len() + block.len() + left <= BUDGET { out.push_str(block) }
+    }
+    ("", note)
+}

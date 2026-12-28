@@ -6,7 +6,7 @@ namespace codepeek
 // a token is at least one byte, so this always fits the server's 2048-token batch
 priv const EMBED_BYTES: u64 = 1600
 priv const BODY_LINES: u64 = 12
-priv const VECTOR: u64 = 3072
+const VECTOR: u64 = 3072
 
 pub fn socket_path(home: str) -> str needs { std.sys.Env } {
     std.sys.Env.var("CODEPEEK_EMBED_SOCK") ?? "$home/.local/share/codepeek/embed.sock"
@@ -47,7 +47,7 @@ pub fn model_of(sock: str) -> Option<str> needs { std.os.Libc } {
 }
 
 /// 768 little-endian f32, or `.None`.
-priv fn embed(sock: str, text: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+pub fn embed(sock: str, text: str) -> Option<Vec<u8>> needs { std.os.Libc } {
     let cut: str = text[0..text.floor_char_boundary(std.num.min(text.len(), EMBED_BYTES))].clone()
     let body = "{\"input\": ${std.json.encode(cut)}, \"encoding_format\": \"base64\"}"
     let .Some(reply) = http(sock, "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body") else { return .None }
@@ -62,7 +62,7 @@ priv fn embed(sock: str, text: str) -> Option<Vec<u8>> needs { std.os.Libc } {
     if out.len() == VECTOR { .Some(out) } else { .None }
 }
 
-priv fn float(b: [u8], at: u64) -> f64 {
+fn float(b: [u8], at: u64) -> f64 {
     let bits = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
     std.f32.from_bits(bits).to_f64()
 }

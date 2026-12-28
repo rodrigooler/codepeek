@@ -804,6 +804,31 @@ check "overview of an unknown folder" 1 "$("$BIN" overview nope >/dev/null 2>&1;
 printf 'export function f%s() {}\nf%s()\nf%s()\n' $(for i in $(seq 1 400); do echo "$i $i $i"; done) > big.ts
 for i in $(seq 1 60); do mkdir -p "very-long-folder-name-for-the-size-cap-$i" && echo 'export const a = 1' > "very-long-folder-name-for-the-size-cap-$i/a.ts"; done
 check "overview stays under 6 KB" yes "$([[ $("$BIN" overview | wc -c) -le 6000 ]] && echo yes || echo no)"
+# task: words, names and git history together, with no embedding server
+export CODEPEEK_EMBED_SOCK=$T/none.sock
+git init -q "$T/task" && cd "$T/task" || exit 1
+mkdir -p src test
+printf 'export function refundCharge(id: string) { return id }\n' > src/refund.ts
+printf 'import { refundCharge } from "./refund"\nexport function handleWebhook() { return refundCharge("a") }\n' > src/webhook.ts
+printf 'import { refundCharge } from "../src/refund"\nrefundCharge("b")\n' > test/refund.test.ts
+printf 'export const limit = 1\n' > src/settings.ts
+printf 'export function paint() { return "color" }\n' > src/theme.ts
+commit() { git add -A && git -c user.name=t -c user.email=t@t commit -qm "$1"; }
+commit init || exit 1
+echo '// x' >> src/settings.ts; commit 'fix: estorno duplicado' || exit 1
+# a later commit, so recency alone would not put settings.ts first
+echo '// y' >> src/theme.ts; commit 'chore: colors' || exit 1
+got=$("$BIN" task 'Refund charges twice' 2>"$T/note")
+check "task puts the file named and defining it first, with symbol, caller and test" 'src/refund.ts  [path refund; text]
+  1 refundCharge
+  callers of refundCharge: src/webhook.ts:2 handleWebhook
+  tests: test/refund.test.ts' "$(head -4 <<<"$got")"
+check "task leaves unrelated files out of the top" 0 "$(head -1 <<<"$got" | grep -c theme)"
+check "task says it ranks without the server" 'codepeek: no embedding server, ranked by words and history' "$(cat "$T/note")"
+check "task finds a file only its commit message names" 'src/settings.ts  [past commits]' "$("$BIN" task 'estorno' 2>/dev/null | head -1)"
+check "task with nothing to search for" 1 "$("$BIN" task 'the and of' >/dev/null 2>&1; echo $?)"
+check "task stays under 3 KB" yes "$([[ $("$BIN" task 'refund webhook paint limit' 2>/dev/null | wc -c) -le 3000 ]] && echo yes || echo no)"
+
 cd "$T/repo" || exit 1
 echo "failures: $fails"
 [[ $fails == 0 ]]
