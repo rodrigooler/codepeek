@@ -174,3 +174,7 @@ one is reported and rebuilt. `outline`, `search` and `ask` do not use it. Text a
 changed it and the code that uses it. `codepeek migrations [PATH]` lists each file with its tables, `!`
 risks and `?` statements it could not read. Files are read as text: no SQL runs and no database is
 contacted. Order follows `atlas.sum` when present, otherwise the file number.
+
+## License
+
+[MIT](LICENSE). Vendored code and grammars: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
