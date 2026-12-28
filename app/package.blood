@@ -1,0 +1,7 @@
+Package {
+    name: "codemap"
+    src: "."
+    entry: "codemap.main"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "tree_sitter", caps: [.Random] }]
+}

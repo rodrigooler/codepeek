@@ -1,0 +1,544 @@
+namespace codemap
+
+// `overview`: one page about the repo. Each blob is reduced to its imports and call counts, kept in one
+// pack file per repository, so a warm run reads one file instead of one cache entry per source file.
+// Definitions are looked up only for the most called names, through the name index.
+// Pack: "=<doc key>" then that blob's lines; the last line is "#<xxh64 of the rest>".
+
+priv const CAP: u64 = 6000
+
+/// The facts of one blob the overview needs, one per line.
+priv fn summarize(x: Extract) -> str {
+    let out = ""
+    let calls = Map.new<str, u64>()
+    let serve = false
+    let main = false
+    for r in x.recs {
+        if r.tag == "I" {
+            let cut = r.info.find(" ") catch { _ => continue }
+            out.push("I\t${r.name}\t${r.info[0..cut]}\t${r.info[cut + 1..r.info.len()]}\n")
+        } else if r.tag == "D" {
+            if r.name == "main" && (r.info == "function" || r.info == "fn" || r.info == "def") { main = true }
+        } else if r.tag == "C" || r.tag == "M" || r.tag == "S" {
+            let parts = r.name.split(".")
+            let name: str = parts[parts.len() - 1].clone()
+            let recv = ""
+            if r.tag == "M" {
+                // route registrations and fluent chains are a library's methods, not this repo's
+                let verbs: Vec<str> = ["post", "put", "patch", "head", "options", "register"]
+                let std_names: Vec<str> = ["new", "unwrap", "expect", "len", "is_empty", "from", "into", "ok", "err", "as_str", "to_string", "to_owned", "clone", "default", "take", "lock", "contains", "iter", "collect", "insert", "extend"]
+                if r.of == "lib" || builtin_member(name) || verbs.contains(name.clone()) || std_names.contains(name.clone()) { continue }
+                for t in r.of.split(" ") {
+                    if t.starts_with("v:") || t.starts_with("c:") { recv = t[2..t.len()].clone() }
+                }
+            } else if r.tag == "C" {
+                recv = name.clone()
+            }
+            if r.info == "<top>" && (name == "listen" || name == "serve" || name == "createRoot" || name == "hydrateRoot") { serve = true }
+            let key = if recv == name { "$name\t=" } else { "$name\t$recv" }
+            calls.insert(key.clone(), (calls.lookup(key) ?? 0) + 1)
+        }
+    }
+    for k in calls.keys_view() { out.push("C\t$k\t${calls.lookup(k) ?? 0}\n") }
+    if serve { out.push("S\n") }
+    if main { out.push("M\n") }
+    out
+}
+
+priv struct Totals {
+    // "family name" -> non-test call sites
+    calls: Map<str, u64>,
+    // "a -> b" -> importing files
+    edges: Map<str, u64>,
+    mains: Vec<str>,
+    // "dir spec" -> file index + 1, 0 for outside the repo: resolving a package import parses its manifest
+    seen: Map<str, u64>,
+}
+
+priv struct Count {
+    name: str,
+    n: u64,
+}
+
+priv fn bump(mut m: Map<str, u64>, key: str, by: u64) { m.insert(key.clone(), (m.lookup(key) ?? 0) + by) }
+
+/// Largest first, then by name.
+priv fn ranked(m: Map<str, u64>) -> Vec<Count> {
+    let out: Vec<Count> = []
+    for k in m.keys_view() { out.push(Count { name: k.clone(), n: m.lookup(k) ?? 0 }) }
+    out.sort_by { a, b => if a.n == b.n { a.name.cmp(b.name) } else { b.n.cmp(a.n) } }
+    out
+}
+
+/// Folds the summary lines of file `i` into the totals. Import lines come first in a summary.
+priv fn absorb(mut t: Totals, repo: Repo, part: [str], scoped: [bool], i: u64, lines: [str]) {
+    let path = repo.files[i].path.clone()
+    let lang = family(path)
+    let testing = is_test(path)
+    let outer = Set.new<str>()
+    let alias = Map.new<str, str>()
+    let targets = Set.new<str>()
+    for line in lines {
+        let f = line.split("\t")
+        if f[0] == "I" && f.len() == 4 {
+            let at = if f[3].starts_with(".") { "${first_dirs(path, 99)} ${f[3]}" } else if f[3].starts_with("@/") || f[3].starts_with("~/") { "${first_dirs(path, 99)} ${f[3]}" } else { f[3].clone() }
+            let hit = t.seen.lookup(at) ?? if resolve_spec(repo, path, f[3]) is .Some(j) { j + 1 } else { 0 }
+            t.seen.insert(at, hit)
+            if hit > 0 {
+                let j = hit - 1
+                if part[j] != part[i] && (scoped[i] || scoped[j]) && !testing { let _ = targets.insert(part[j].clone()) }
+                if f[2] != "*" && f[2] != "default" && f[2] != f[1] { alias.insert(f[1].clone(), f[2].clone()) }
+            } else if !f[1].is_empty() {
+                let _ = outer.insert(f[1].clone())
+            }
+        } else if f[0] == "C" && f.len() == 4 {
+            let recv: str = if f[2] == "=" { f[1].clone() } else { f[2].clone() }
+            if testing || !recv.is_empty() && outer.contains(recv) { continue }
+            let name: str = alias.lookup(f[1]) ?? f[1].clone()
+            bump(mut t.calls, "$lang $name", std.num.parse_u64(f[3]) catch { _ => 0 })
+        } else if f[0] == "M" {
+            if !testing && scoped[i] && (lang == "rust" || lang == "blood" || lang == "go" || lang == "c" || lang == "java" || lang == "py") { t.mains.push(repo.files[i].shown.clone()) }
+        } else if f[0] == "S" {
+            if !testing && scoped[i] { t.mains.push(repo.files[i].shown.clone()) }
+        }
+    }
+    for to in targets.items_view() { bump(mut t.edges, "${part[i]} -> $to", 1) }
+}
+
+priv fn pack_read(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed => return "",
+    }
+    // "#" + decimal + newline
+    let cut: u64 = text.len()
+    if cut < 2 { return "" }
+    cut -= 1
+    while cut > 0 && text.byte(cut - 1) != '\n' { cut -= 1 }
+    let sum: str = text[cut..text.len()].clone()
+    if sum != "#${std.hash.xxh64(std.bytes.of_str(text).view_of()[0..cut], 0)}\n" { return "" }
+    text[0..cut].clone()
+}
+
+/// Every file of the listing folded into `t`: from the pack where its blob is there, else extracted.
+priv fn fold(mut t: Totals, repo: Repo, e: Engine, top: str, pack_path: str, part: [str], scoped: [bool]) needs { std.sys.Fs, std.sys.Stdio } {
+    let wanted = Map.new<str, Vec<u64>>()
+    for i in 0..repo.files.len() {
+        if repo.blobs[i].is_empty() { continue }
+        let key = doc_key(language_of(repo.files[i].path), repo.blobs[i])
+        let at = wanted.remove(key.clone()) ?? []
+        at.push(i)
+        wanted.insert(key, at)
+    }
+    let done = Vec.filled<bool>(repo.files.len(), false)
+    let kept = std.bytes.Bytes.new()
+    let old = pack_read(pack_path)
+    let stale = false
+    let key = ""
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    // once: `of_str` copies
+    let raw = std.bytes.of_str(old)
+    loop {
+        let end = if at >= old.len() { old.len() } else { std.bytes.find_byte(raw.view_of(), at, old.len(), '\n') }
+        let line: str = if at >= old.len() { "" } else { old[at..end].clone() }
+        if at >= old.len() || line.starts_with("=") {
+            if !key.is_empty() {
+                if wanted.lookup(key) is .Some(files) {
+                    kept.push_str("=$key\n")
+                    for l in lines { kept.push_str("$l\n") }
+                    for i in files {
+                        absorb(mut t, repo, part, scoped, i, lines.view_of())
+                        done[i] = true
+                    }
+                } else {
+                    stale = true
+                }
+            }
+            if at >= old.len() { break }
+            key = line[1..line.len()].clone()
+            lines = []
+        } else {
+            lines.push(line)
+        }
+        at = end + 1
+    }
+    let added = Set.new<str>()
+    let misses: u64 = 0
+    for i in 0..repo.files.len() {
+        if done[i] { continue }
+        let x = try { extract(e, top, FileRef { path: repo.files[i].path.clone(), blob: repo.blobs[i].clone() })? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("codemap: ${repo.files[i].path}: cannot read: $kind")
+                continue
+            },
+            std.Malformed => continue,
+        }
+        let summary = summarize(x)
+        absorb(mut t, repo, part, scoped, i, summary.lines().view_of())
+        if repo.blobs[i].is_empty() { continue }
+        let k = doc_key(language_of(repo.files[i].path), repo.blobs[i])
+        if added.insert(k.clone()) {
+            kept.push_str("=$k\n$summary")
+            misses += 1
+        }
+    }
+    if misses == 0 && !stale { return }
+    let sum = std.hash.xxh64(kept.view_of(), 0)
+    kept.push_str("#$sum\n")
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(pack_path)?)?
+        std.sys.Fs.write_atomic(pack_path, kept.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("codemap: overview cache not written: $kind"),
+        std.NotFound => {},
+    }
+}
+
+priv struct Manifest {
+    // "" or "dir/"
+    dir: str,
+    name: str,
+    deps: Vec<str>,
+}
+
+/// Cargo.toml and Blood package files: their name and the names they depend on.
+priv fn manifests(repo: Repo, top: str) -> Vec<Manifest> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let paths: Vec<str> = []
+    if (repo.files.view_of().any { f => f.path.ends_with(".rs") }) {
+        for p in git(top, ["ls-files", "-z", "-c", "-o", "--exclude-standard", "--", "Cargo.toml", "*/Cargo.toml"])?.split("\0") {
+            if !p.is_empty() { paths.push(p.clone()) }
+        }
+    }
+    for f in repo.files {
+        if f.path == "package.blood" || f.path.ends_with("/package.blood") { paths.push(f.path.clone()) }
+    }
+    let out: Vec<Manifest> = []
+    for p in paths {
+        let text = try { std.sys.Fs.read_text("$top/$p")? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed => continue,
+        }
+        let parts = p.split("/")
+        let m = Manifest { dir: p[0..p.len() - parts[parts.len() - 1].len()].clone(), name: "", deps: [] }
+        if p.ends_with(".toml") {
+            let section = ""
+            for raw in text.lines() {
+                let line: str = raw.trim().clone()
+                if line.starts_with("[") {
+                    section = line.replace("[", "").replace("]", "").clone()
+                    // `[dependencies.name]`
+                    if section.starts_with("dependencies.") { m.deps.push(section[13..section.len()].clone()) }
+                    continue
+                }
+                let cut = line.find("=") catch { _ => continue }
+                let key: str = line[0..cut].trim().split(".")[0].clone()
+                if section == "package" && key == "name" { m.name = line[cut + 1..line.len()].trim().replace("\"", "").clone() }
+                if section.ends_with("dependencies") { m.deps.push(key) }
+            }
+            // a virtual workspace manifest is not a part
+            if m.name.is_empty() { continue }
+        } else {
+            let pieces = text.split("name: \"")
+            for k in 1..pieces.len() {
+                let name: str = pieces[k].split("\"")[0].clone()
+                if k == 1 { m.name = name } else { m.deps.push(name) }
+            }
+        }
+        out.push(m)
+    }
+    out
+}
+
+priv fn first_dirs(path: str, depth: u64) -> str {
+    let parts = path.split("/")
+    let n = std.num.min(depth, parts.len() - 1)
+    if n == 0 { return "./" }
+    "${std.text.join(parts.slice(0, n), "/")}/"
+}
+
+/// The package holding each file, else its folder under the scope; a folder holding most of the repo
+/// is split one level down.
+priv fn parts_of(repo: Repo, dirs: [str], scope: str) -> Vec<str> {
+    let n = repo.files.len()
+    let out: Vec<str> = []
+    let packaged = Vec.filled<bool>(n, false)
+    let depth = Vec.filled<u64>(n, 1)
+    for i in 0..n {
+        let path = repo.files[i].path.clone()
+        let inside = path.starts_with(scope)
+        if inside && !scope.is_empty() { depth[i] = scope.split("/").len() }
+        let best = ""
+        for d in dirs {
+            if d.len() > best.len() && path.starts_with(d) && (!inside || d.len() > scope.len()) { best = d.clone() }
+        }
+        packaged[i] = !best.is_empty()
+        out.push(if best.is_empty() { first_dirs(path, depth[i]) } else { best })
+    }
+    for _ in 0..3 {
+        let size = Map.new<str, u64>()
+        let total: u64 = 0
+        for i in 0..n {
+            if !repo.files[i].path.starts_with(scope) { continue }
+            total += 1
+            if !packaged[i] { bump(mut size, out[i], 1) }
+        }
+        let big = ""
+        for c in ranked(size) {
+            if c.name != "./" && c.n * 10 > total * 7 { big = c.name.clone() }
+            break
+        }
+        if big.is_empty() { break }
+        for i in 0..n {
+            if out[i] != big || packaged[i] { continue }
+            depth[i] += 1
+            out[i] = first_dirs(repo.files[i].path, depth[i])
+        }
+    }
+    out
+}
+
+priv fn mix(langs: Map<str, u64>, cap: u64) -> str {
+    let rows: Vec<str> = []
+    for c in ranked(langs) {
+        if rows.len() == cap {
+            rows.push("..")
+            break
+        }
+        rows.push("${c.name} ${c.n}")
+    }
+    std.text.join(rows, ", ")
+}
+
+priv fn top_rows(m: Map<str, u64>, cap: u64, sep: str) -> str {
+    let all = ranked(m)
+    let rows: Vec<str> = []
+    for c in all {
+        if rows.len() == cap {
+            rows.push("+${all.len() - cap} more")
+            break
+        }
+        rows.push("${c.name} ${c.n}")
+    }
+    std.text.join(rows, sep)
+}
+
+/// What a package.json declares as runnable.
+priv fn runnable(p: Package) -> Vec<str> {
+    let out: Vec<str> = []
+    let data = std.bytes.of_str(p.json)
+    if (try {
+        let _ = std.json.Cursor.new(data.view_of()).field("bin")?
+        true
+    } catch { std.json.Bad => false }) { out.push("bin") }
+    for key in ["start", "dev"] {
+        let cmd = try { std.json.Cursor.new(data.view_of()).field("scripts")?.field(key)?.as_str()? } catch { std.json.Bad => continue }
+        // a command line, so bare secret values are hidden too
+        let shown = redacted("x.sh", ["$cmd"])[0].clone()
+        let cut = if shown.len() > 70 { "${shown[0..shown.floor_char_boundary(70)]}..." } else { shown }
+        out.push("$key `$cut`")
+    }
+    out
+}
+
+/// The most called names that this repo defines. Only their defining files are loaded.
+priv fn most_called(mut repo: Repo, e: Engine, top: str, calls: Map<str, u64>, part: [str], scoped: [bool], importers: Map<str, u64>, lim: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } {
+    let rows: Vec<str> = []
+    let tried: u64 = 0
+    for c in ranked(calls) {
+        // shortcut: stops after 400 names, so a repo calling mostly libraries may list fewer
+        if rows.len() == lim || tried == 400 || c.n < 2 { break }
+        let cut = c.name.find(" ") catch { _ => continue }
+        let lang: str = c.name[0..cut].clone()
+        let name: str = c.name[cut + 1..c.name.len()].clone()
+        if name == "main" || name == "new" { continue }
+        tried += 1
+        let want = matching(repo, top, name, true)
+        let holders: u64 = 0
+        for i in 0..want.len() {
+            // files read at open are not in the index answer
+            if want[i] && (repo.blobs[i].is_empty() || family(repo.files[i].path) != lang) { want[i] = false }
+            if want[i] { holders += 1 }
+        }
+        // a name with many definitions says nothing about any of them
+        if holders > 3 { continue }
+        load_files(mut repo, e, top, want.view_of())
+        let defs: u64 = 0
+        // of several definitions, the one in the most imported part
+        let at = ""
+        let best: u64 = 0
+        for i in 0..repo.files.len() {
+            if repo.files[i].recs.len() == 0 || family(repo.files[i].path) != lang || is_test(repo.files[i].path) { continue }
+            for r in repo.files[i].recs {
+                if r.tag != "D" || !matches(r.name, name) || r.of.starts_with("@sig") || r.of.contains("@cb") || r.of.contains("@in:") { continue }
+                let callable = r.info == "function" || r.info == "fn" || r.info == "method" || r.info == "def" || r.info == "macro" || r.info == "const" && name.byte(0) >= 'A' && name.byte(0) <= 'Z'
+                if !callable { continue }
+                defs += 1
+                if !scoped[i] { continue }
+                let score = 1 + (importers.lookup(part[i]) ?? 0)
+                if score > best {
+                    best = score
+                    at = "${repo.files[i].shown}:${r.line}"
+                }
+            }
+        }
+        if at.is_empty() || defs > 3 { continue }
+        let more = if defs > 1 { " (1 of $defs defs)" } else { "" }
+        rows.push(" $name ${c.n}  $at$more\n")
+    }
+    if rows.len() == 0 { return }
+    out.push_str("== most called (heuristic: non-test call sites matched by name only; names with over 3 defs left out)\n")
+    for r in rows { out.push_str(r) }
+}
+
+/// `path` is a folder relative to the repo root, "" for all of it. False when it holds no source file.
+pub fn overview(e: Engine, top: str, prefix: str, cache: str, path: str, move listed: Vec<FileRef>, mut out: std.bytes.Bytes) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let scope = if path.is_empty() || path == "." { "" } else { "${path}/" }
+    let repo = open_repo(e, top, prefix, cache, "", move listed)?
+    let scoped: Vec<bool> = []
+    for f in repo.files { scoped.push(f.path.starts_with(scope)) }
+    if !(scoped.view_of().any { s => s }) { return false }
+    let mans = manifests(repo, top)?
+    let dirs: Vec<str> = []
+    for p in repo.packages {
+        if !p.dir.is_empty() { dirs.push(p.dir.clone()) }
+    }
+    for m in mans {
+        if !m.dir.is_empty() { dirs.push(m.dir.clone()) }
+    }
+    let part = parts_of(repo, dirs.view_of(), scope)
+
+    let t = Totals { calls: Map.new(), edges: Map.new(), mains: [], seen: Map.new() }
+    fold(mut t, repo, e, top, "$cache/overview", part.view_of(), scoped.view_of())
+
+    need_routes(mut repo, e, top)
+    let routes = Map.new<str, u64>()
+    let route_total: u64 = 0
+    for r in route_list(repo) {
+        if !scoped[r.file] { continue }
+        bump(mut routes, part[r.file], 1)
+        route_total += 1
+    }
+
+    let sizes = Map.new<str, u64>()
+    let tests = Map.new<str, u64>()
+    let test_dirs = Map.new<str, u64>()
+    let langs = Map.new<str, u64>()
+    let by_part = Map.new<str, Map<str, u64>>()
+    let files: u64 = 0
+    let test_total: u64 = 0
+    for i in 0..repo.files.len() {
+        if !scoped[i] { continue }
+        let p = repo.files[i].path.clone()
+        let lang = language_of(p)
+        files += 1
+        bump(mut sizes, part[i], 1)
+        bump(mut langs, lang, 1)
+        let have = by_part.remove(part[i].clone()) ?? Map.new()
+        bump(mut have, lang, 1)
+        by_part.insert(part[i].clone(), have)
+        if is_test(p) {
+            test_total += 1
+            bump(mut tests, part[i], 1)
+            bump(mut test_dirs, first_dirs(relative(prefix, p), 3), 1)
+        }
+    }
+
+    let detail = !scope.is_empty()
+    out.push_str("$files source files${if scope.is_empty() { "" } else { " under $scope" }}: ${mix(langs, 8)}\n")
+    out.push_str("== parts: files (languages), routes, test files\n")
+    let order = ranked(sizes)
+    let cap: u64 = if detail { 30 } else { 18 }
+    for k in 0..order.len() {
+        if k == cap {
+            out.push_str(" +${order.len() - cap} smaller parts; scope with overview PATH\n")
+            break
+        }
+        let name: str = order[k].name.clone()
+        let r = routes.lookup(name) ?? 0
+        let n = tests.lookup(name) ?? 0
+        let inside = mix(by_part.lookup(name) ?? Map.new(), 3)
+        out.push_str(" $name ${order[k].n} ($inside)${if r > 0 { ", $r routes" } else { "" }}${if n > 0 { ", $n tests" } else { "" }}\n")
+    }
+
+    // manifest dependencies between the Rust and Blood packages
+    let named = Map.new<str, str>()
+    for m in mans { named.insert(m.name.clone(), if m.dir.is_empty() { "./" } else { m.dir.clone() }) }
+    for m in mans {
+        for d in m.deps {
+            let from = if m.dir.is_empty() { "./" } else { m.dir.clone() }
+            if named.lookup(d) is .Some(to) {
+                if to != from && (m.dir.starts_with(scope) || to.starts_with(scope)) { bump(mut t.edges, "$from -> $to*", 0) }
+            }
+        }
+    }
+    let importers = Map.new<str, u64>()
+    for c in ranked(t.edges) {
+        let p = c.name.split(" -> ")
+        bump(mut importers, p[1].clone(), c.n)
+    }
+    if t.edges.len() > 0 {
+        out.push_str("== imports: from -> to, importing files (to* = a dependency the manifest declares)\n")
+        let all = ranked(t.edges)
+        // one line per importer
+        let from: Vec<str> = []
+        let to = Map.new<str, Vec<str>>()
+        for c in all {
+            let p = c.name.split(" -> ")
+            if !to.contains(p[0].clone()) { from.push(p[0].clone()) }
+            let have = to.remove(p[0].clone()) ?? []
+            have.push(if c.n == 0 { p[1].clone() } else { "${p[1]} ${c.n}" })
+            to.insert(p[0].clone(), have)
+        }
+        // largest parts first
+        from.sort_by { a, b => if (sizes.lookup(a) ?? 0) == (sizes.lookup(b) ?? 0) { a.cmp(b) } else { (sizes.lookup(b) ?? 0).cmp(sizes.lookup(a) ?? 0) } }
+        let width: u64 = if detail { 12 } else { 6 }
+        for k in 0..from.len() {
+            if k == (if detail { 30 } else { 14 }) {
+                out.push_str(" +${from.len() - k} more importers\n")
+                break
+            }
+            let have = to.lookup(from[k]) ?? []
+            let more = if have.len() > width { " +${have.len() - width}" } else { "" }
+            out.push_str(" ${from[k]} -> ${std.text.join(have.slice(0, std.num.min(have.len(), width)), ", ")}$more\n")
+        }
+    }
+
+    let entries: Vec<str> = []
+    for p in repo.packages {
+        if !p.dir.starts_with(scope) { continue }
+        let d = runnable(p)
+        if d.len() > 0 { entries.push("${if p.dir.is_empty() { "./" } else { p.dir.clone() }}package.json: ${std.text.join(d, ", ")}") }
+    }
+    entries.sort()
+    let mains = std.mem.take(mut t.mains)
+    mains.sort_by { a, b => if a.split("/").len() == b.split("/").len() { a.cmp(b) } else { a.split("/").len().cmp(b.split("/").len()) } }
+    if entries.len() + mains.len() > 0 {
+        out.push_str("== entry points: package.json, then files with main() or a top-level listen/serve/createRoot\n")
+        let lim: u64 = if detail { 20 } else { 8 }
+        for k in 0..std.num.min(entries.len(), lim) { out.push_str(" ${entries[k]}\n") }
+        if entries.len() > lim { out.push_str(" +${entries.len() - lim} more packages\n") }
+        if mains.len() > 0 {
+            let more = if mains.len() > lim { " +${mains.len() - lim} more" } else { "" }
+            out.push_str(" files: ${std.text.join(mains.slice(0, std.num.min(mains.len(), lim)), " ")}$more\n")
+        }
+    }
+
+    if route_total > 0 { out.push_str("== routes: $route_total (per part above; list with `codemap routes`)\n") }
+    for c in table_counts(top, scope)? {
+        out.push_str("== tables: ${c.n} after folding ${relative(prefix, c.name)} (`codemap table NAME`)\n")
+    }
+
+    most_called(mut repo, e, top, t.calls, part.view_of(), scoped.view_of(), importers, if detail { 25 } else { 12 }, mut out)
+    if test_total > 0 { out.push_str("== tests: $test_total files; by folder: ${top_rows(test_dirs, 6, ", ")}\n") }
+
+    // whatever the repo, the answer stays small
+    if out.len() > CAP {
+        let text = try { std.text.from_utf8_slice(out.view_of()[0..CAP - 40])? } catch { std.Malformed => "" }
+        let lines = text.split("\n")
+        out.clear()
+        for k in 0..lines.len() - 1 { out.push_str("${lines[k]}\n") }
+        out.push_str("... cut; narrow with overview PATH\n")
+    }
+    true
+}

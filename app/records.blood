@@ -1,0 +1,76 @@
+namespace codemap
+
+/// One definition (`D`), bare call (`C`), member call (`M`), `this.`/`self.` call to a method of the enclosing class or impl (`S`) or import binding (`I`).
+/// `info` is the kind for a definition, the enclosing function for a call, `imported specifier` for an import.
+pub struct Rec {
+    pub tag: str,
+    pub line: u64,
+    // last line of a definition; same as `line` otherwise
+    pub end: u64,
+    pub name: str,
+    pub info: str,
+    // TS/JS only. `D`: `@m` member, `@cb` callback in call arguments, `@sig` signature, `@in:a-b` local to those lines, then owner names.
+    // Member calls: `lib`, or `v:receiver` and its type names. `F` (interface field): the interface.
+    pub of: str,
+}
+
+/// Everything extracted from one file's bytes.
+pub struct Extract {
+    pub recs: Vec<Rec>,
+    // first line the parser could not read; 0 when the whole file parsed
+    pub bad_line: u64,
+}
+
+pub fn hex(bytes: [u8]) -> str fails { std.Malformed } {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_byte(digits[(bytes[i] / 16).to_u64()])
+        out.push_byte(digits[(bytes[i] % 16).to_u64()])
+    }
+    out.to_str()?
+}
+
+/// The git blob id of `src` (SHA-1 object format).
+pub fn blob_id(src: [u8]) -> str fails { std.Malformed } {
+    let data = std.bytes.Bytes.with_capacity(src.len() + 32)
+    data.push_str("blob ")
+    data.push_u64(src.len())
+    data.push_byte(0)
+    data.push_bytes(src)
+    hex(std.crypto.sha1(data.view_of()))?
+}
+
+/// Cache entry: one record per line, then a checksum line so damage is detected.
+pub fn encode_entry(x: Extract) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("E\t${x.bad_line}\n")
+    for r in x.recs {
+        out.push_str("${r.tag}\t${r.line}\t${r.end}\t${r.name}\t${r.info}\t${r.of}\n")
+    }
+    let sum = hex(std.crypto.sha1(out.view_of()))?
+    out.push_str("$sum\n")
+    out
+}
+
+/// `.None` means the entry is damaged and the file must be parsed again.
+pub fn decode_entry(text: str) -> Option<Extract> fails { std.Malformed } {
+    // 40 hex digits plus a newline
+    if text.len() < 41 || !text.ends_with("\n") || !text.is_char_boundary(text.len() - 41) { return .None }
+    let body: view str = text[0..text.len() - 41]
+    let sum: view str = text[text.len() - 41..text.len() - 1]
+    let want = hex(std.crypto.sha1(std.bytes.of_str(body).view_of()))?
+    if want != sum { return .None }
+    let out = Extract { recs: [], bad_line: 0 }
+    for line in body.lines() {
+        let f = line.split("\t")
+        if f.len() == 2 && f[0] == "E" {
+            out.bad_line = std.num.parse_u64(f[1]) catch { _ => { return .None } }
+        } else if f.len() == 6 {
+            let n: u64 = std.num.parse_u64(f[1]) catch { _ => { return .None } }
+            let end: u64 = std.num.parse_u64(f[2]) catch { _ => { return .None } }
+            out.recs.push(Rec { tag: f[0].clone(), line: n, end, name: f[3].clone(), info: f[4].clone(), of: f[5].clone() })
+        }
+    }
+    .Some(out)
+}

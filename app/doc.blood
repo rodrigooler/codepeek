@@ -1,0 +1,254 @@
+namespace codemap
+
+// Text and config files: headings and key paths, read from the file on each run (never cached or
+// indexed). `of` is "" for what `outline` lists, "deep" for keys below the top.
+
+priv fn base_of(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// An env file that is not an example: its values are never printed.
+pub fn is_secret(path: str) -> bool {
+    let name = lower(base_of(path))
+    let env = name.starts_with(".env") || name.ends_with(".env") || name.contains(".env.") || name == ".pgpass"
+    env && language_of(path).is_empty() && !(name.contains("example") || name.contains("sample") || name.contains("template"))
+}
+
+/// "" for a file with no sections.
+pub fn doc_of(path: str) -> str {
+    let name = lower(base_of(path))
+    if !language_of(path).is_empty() || is_secret(path) { return "" }
+    if name.contains(".env") { return "env" }
+    if name.starts_with("dockerfile") || name.ends_with(".dockerfile") { return "docker" }
+    if name.ends_with(".md") || name.ends_with(".mdx") { return "md" }
+    if name.ends_with(".json") || name.ends_with(".jsonc") { return "json" }
+    if name.ends_with(".yaml") || name.ends_with(".yml") { return "yaml" }
+    if name.ends_with(".toml") || name.ends_with(".ini") { return "toml" }
+    ""
+}
+
+priv fn section(line: u64, name: str, kind: str, top: bool) -> Rec {
+    Rec { tag: "D", line, end: line, name: name.clone(), info: kind.clone(), of: if top { "" } else { "deep" } }
+}
+
+priv struct Level {
+    rec: u64,
+    level: u64,
+}
+
+priv fn close(mut out: Vec<Rec>, mut open: Vec<Level>, level: u64, end: u64) {
+    while open.len() > 0 && open[open.len() - 1].level >= level {
+        out[open[open.len() - 1].rec].end = end
+        let _ = open.pop() catch { _ => break }
+    }
+}
+
+priv fn markdown(lines: [str]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    let open: Vec<Level> = []
+    let fence = ""
+    for n in 0..lines.len() {
+        let body: str = lines[n].trim().clone()
+        if body.starts_with("```") || body.starts_with("~~~") {
+            let mark: str = body[0..3].clone()
+            if fence.is_empty() { fence = mark } else if fence == mark { fence = "" }
+            continue
+        }
+        if !fence.is_empty() || !lines[n].starts_with("#") { continue }
+        let level: u64 = 0
+        while level < lines[n].len() && lines[n].byte(level) == '#' { level += 1 }
+        if level > 6 || level >= lines[n].len() || lines[n].byte(level) != ' ' { continue }
+        close(mut out, mut open, level, n)
+        open.push(Level { rec: out.len(), level })
+        out.push(section(n + 1, lines[n][level..lines[n].len()].trim(), "h$level", true))
+    }
+    close(mut out, mut open, 0, lines.len())
+    out
+}
+
+priv fn yaml(lines: [str]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    let open: Vec<Level> = []
+    let last: u64 = 1
+    // lines indented past this belong to a `|` or `>` block
+    let block: u64 = std.u64.MAX
+    for n in 0..lines.len() {
+        let body: str = lines[n].trim().clone()
+        if body.is_empty() || body.starts_with("#") { continue }
+        let indent: u64 = 0
+        while indent < lines[n].len() && lines[n].byte(indent) == ' ' { indent += 1 }
+        if indent > block {
+            last = n + 1
+            continue
+        }
+        block = std.u64.MAX
+        // a new document
+        if body == "---" {
+            close(mut out, mut open, 0, last)
+            continue
+        }
+        while body.starts_with("- ") {
+            body = body[2..body.len()].trim().clone()
+            indent += 2
+        }
+        close(mut out, mut open, indent + 1, last)
+        last = n + 1
+        let cut = body.find(": ") catch { _ => if body.ends_with(":") { body.len() - 1 } else { continue } }
+        let written: str = body[0..cut].clone()
+        let bare: str = written.replace("\"", "").clone()
+        let key: str = bare.replace("'", "").clone()
+        if key.is_empty() || key.starts_with("{") || key.starts_with("[") || key.contains("$$") { continue }
+        let name = key.clone()
+        if open.len() > 0 { name = "${out[open[open.len() - 1].rec].name}.$key" }
+        let value: str = body[std.num.min(cut + 1, body.len())..body.len()].trim().clone()
+        if value.starts_with("|") || value.starts_with(">") { block = indent }
+        let top = open.len() == 0
+        open.push(Level { rec: out.len(), level: indent + 1 })
+        out.push(section(n + 1, name, "key", top))
+    }
+    close(mut out, mut open, 0, last)
+    out
+}
+
+/// Keys of objects, by path; arrays add nothing to the path. `//` and `/* */` are skipped.
+priv fn json(src: [u8]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    // one entry per open `{` or `[`: the record it is the value of, or MAX
+    let stack: Vec<u64> = []
+    // the key read and waiting for its value to end
+    let pending = std.u64.MAX
+    let line: u64 = 1
+    let seen_line: u64 = 1
+    let i: u64 = 0
+    let path: Vec<str> = []
+    while i < src.len() {
+        let c = src[i]
+        if c == '\n' { line += 1 }
+        if c == '/' && i + 1 < src.len() && src[i + 1] == '/' {
+            while i < src.len() && src[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < src.len() && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') {
+                if src[i] == '\n' { line += 1 }
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        if c == '"' {
+            let j = i + 1
+            while j < src.len() && src[j] != '"' { j += if src[j] == '\\' { 2 } else { 1 } }
+            let k = j + 1
+            while k < src.len() && (src[k] == ' ' || src[k] == '\t') { k += 1 }
+            if k < src.len() && src[k] == ':' && pending == std.u64.MAX {
+                let key = try { std.text.from_utf8_slice(src[i + 1..std.num.min(j, src.len())])? } catch { std.Malformed => "" }
+                let name = key.clone()
+                if path.len() > 0 { name = "${path[path.len() - 1]}.$key" }
+                pending = out.len()
+                out.push(section(line, name, "key", path.len() == 0))
+                i = k + 1
+                continue
+            }
+            seen_line = line
+            i = j + 1
+            continue
+        }
+        if c == '{' || c == '[' {
+            stack.push(pending)
+            if pending != std.u64.MAX { path.push(out[pending].name.clone()) }
+            pending = std.u64.MAX
+        } else if c == '}' || c == ']' || c == ',' {
+            if pending != std.u64.MAX {
+                out[pending].end = seen_line
+                pending = std.u64.MAX
+            }
+            if c != ',' && stack.len() > 0 {
+                let r = stack.pop() catch { _ => std.u64.MAX }
+                if r != std.u64.MAX {
+                    out[r].end = line
+                    let _ = path.pop() catch { _ => "" }
+                }
+                seen_line = line
+            }
+        } else if c > ' ' {
+            seen_line = line
+        }
+        i += 1
+    }
+    out
+}
+
+/// `[section]` and `key = value` of TOML and INI.
+priv fn toml(lines: [str]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    let table = std.u64.MAX
+    let name = ""
+    for n in 0..lines.len() {
+        let body: str = lines[n].trim().clone()
+        if body.is_empty() || body.starts_with("#") || body.starts_with(";") { continue }
+        // `[target.'cfg(os = "x")'.dependencies]` is a table, `["a", "b"],` inside an array is not
+        if body.starts_with("[") && body.ends_with("]") && !body.contains("\",") {
+            if table != std.u64.MAX { out[table].end = n }
+            name = body.split("]")[0].replace("[", "").trim().clone()
+            table = out.len()
+            out.push(section(n + 1, name, "table", true))
+            continue
+        }
+        if !body.contains("=") { continue }
+        let key: str = body.split("=")[0].trim().replace("\"", "").clone()
+        if key.is_empty() || key.contains(" ") || key.contains("{") { continue }
+        out.push(section(n + 1, if name.is_empty() { key.clone() } else { "$name.$key" }, "key", name.is_empty()))
+    }
+    if table != std.u64.MAX { out[table].end = lines.len() }
+    out
+}
+
+priv fn env(lines: [str]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    for n in 0..lines.len() {
+        let body: str = lines[n].trim().clone()
+        if body.starts_with("#") || !body.contains("=") { continue }
+        let key: str = body.split("=")[0].replace("export ", "").trim().clone()
+        if !key.is_empty() && !key.contains(" ") { out.push(section(n + 1, key, "var", true)) }
+    }
+    out
+}
+
+/// One section per build stage, named by its `AS` alias or its image.
+priv fn docker(lines: [str]) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    for n in 0..lines.len() {
+        let w = lines[n].trim().split(" ")
+        if w.len() < 2 || lower(w[0]) != "from" { continue }
+        if out.len() > 0 { out[out.len() - 1].end = n }
+        let name: str = w[w.len() - 1].clone()
+        if w.len() < 4 || lower(w[w.len() - 2]) != "as" { name = if w[1].starts_with("--") && w.len() > 2 { w[2].clone() } else { w[1].clone() } }
+        out.push(section(n + 1, name, "stage", true))
+    }
+    if out.len() > 0 { out[out.len() - 1].end = lines.len() }
+    out
+}
+
+pub fn sections(path: str, text: str) -> Vec<Rec> {
+    let kind = doc_of(path)
+    if kind == "json" { return json(std.bytes.of_str(text).view_of()) }
+    let lines = text.lines()
+    if kind == "md" { return markdown(lines.view_of()) }
+    if kind == "yaml" { return yaml(lines.view_of()) }
+    if kind == "toml" { return toml(lines.view_of()) }
+    if kind == "env" { return env(lines.view_of()) }
+    if kind == "docker" { return docker(lines.view_of()) }
+    []
+}
+
+/// The sections of a file of the checkout; empty when it cannot be read as text.
+pub fn doc_records(top: str, path: str) -> Vec<Rec> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$top/$path")? } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed => return [],
+    }
+    sections(path, text)
+}

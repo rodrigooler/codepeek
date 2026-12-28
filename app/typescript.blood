@@ -1,0 +1,760 @@
+namespace codemap
+
+priv const QUERY: str = r"
+(ERROR) @error
+(MISSING) @error
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+(function_signature name: (identifier) @name) @signature
+(class_declaration name: (type_identifier) @name) @class
+(abstract_class_declaration name: (type_identifier) @name) @class
+(method_definition name: (property_identifier) @name) @method
+(method_signature name: (property_identifier) @name) @signature
+(abstract_method_signature name: (property_identifier) @name) @signature
+(interface_declaration name: (type_identifier) @name) @interface
+(type_alias_declaration name: (type_identifier) @name) @type
+(enum_declaration name: (identifier) @name) @enum
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @function
+(public_field_definition name: (property_identifier) @name value: [(arrow_function) (function_expression)]) @method
+(pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @method
+(arguments (object (pair value: [(arrow_function) (function_expression)]) @callback))
+(arguments (object (method_definition) @callback))
+(program (lexical_declaration (variable_declarator name: (identifier) @name) @variable))
+(program (variable_declaration (variable_declarator name: (identifier) @name) @variable))
+(program (export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @variable)))
+(assignment_expression left: (member_expression property: (property_identifier) @name) right: [(arrow_function) (function_expression)]) @function
+(object) @object
+(class_heritage) @heritage
+(extends_type_clause) @heritage
+(property_signature name: (property_identifier) @fsig)
+(variable_declarator name: (identifier) @dname type: (type_annotation) @dtype) @decl
+(variable_declarator name: (identifier) @dname value: (_) @dval) @decl
+(required_parameter pattern: (identifier) @dname type: (type_annotation) @dtype) @decl
+(optional_parameter pattern: (identifier) @dname type: (type_annotation) @dtype) @decl
+(public_field_definition name: (property_identifier) @dname type: (type_annotation) @dtype) @decl
+(public_field_definition name: (property_identifier) @dname value: (_) @dval) @decl
+(pair key: (property_identifier) @dname value: (object) @dval) @decl
+(function_declaration return_type: (_) @rtype) @holder
+(arrow_function return_type: (_) @rtype) @holder
+(method_definition return_type: (_) @rtype) @holder
+(call_expression type_arguments: (type_arguments) @rtype) @holder
+(as_expression) @cast
+(satisfies_expression) @cast
+(variable_declarator name: (object_pattern) @dyn value: (await_expression (call_expression function: (import))))
+(call_expression function: (identifier) @call)
+(call_expression function: (member_expression object: (_) @recv property: (property_identifier) @member))
+(new_expression constructor: (identifier) @call)
+(new_expression constructor: (member_expression object: (_) @recv property: (property_identifier) @member))
+"
+
+priv const JSX_QUERY: str = r"
+(jsx_opening_element name: (identifier) @jsx)
+(jsx_self_closing_element name: (identifier) @jsx)
+(jsx_opening_element name: (member_expression property: (property_identifier) @member))
+(jsx_self_closing_element name: (member_expression property: (property_identifier) @member))
+"
+
+// values passed around by name, not called
+priv const TS_REFS: str = r"
+(arguments (identifier) @ref)
+(pair value: (identifier) @ref)
+(shorthand_property_identifier) @ref
+(variable_declarator value: (identifier) @ref)
+(assignment_expression right: (identifier) @ref)
+(augmented_assignment_expression right: (identifier) @ref)
+(array (identifier) @ref)
+(return_statement (identifier) @ref)
+(arrow_function body: (identifier) @ref)
+(ternary_expression consequence: (identifier) @ref)
+(ternary_expression alternative: (identifier) @ref)
+(binary_expression right: (identifier) @ref)
+(required_parameter pattern: (identifier) @param)
+(optional_parameter pattern: (identifier) @param)
+(arrow_function parameter: (identifier) @param)
+(variable_declarator name: (identifier) @bind)
+(shorthand_property_identifier_pattern) @destr
+(array_pattern (identifier) @destr)
+(pair_pattern value: (identifier) @destr)
+"
+
+priv const JSX_REFS: str = r"
+(jsx_expression (identifier) @ref)
+"
+
+priv const RUST_QUERY: str = r"
+(ERROR) @error
+(MISSING) @error
+(function_item name: (identifier) @name) @function
+(function_signature_item name: (identifier) @name) @signature
+(struct_item name: (type_identifier) @name) @struct
+(enum_item name: (type_identifier) @name) @enum
+(union_item name: (type_identifier) @name) @union
+(trait_item name: (type_identifier) @name) @trait
+(type_item name: (type_identifier) @name) @type
+(const_item name: (identifier) @name) @const
+(static_item name: (identifier) @name) @static
+(impl_item type: (_) @owner) @impl
+(mod_item name: (identifier) @name body: (declaration_list)) @mod
+(macro_definition name: (identifier) @name) @macro
+(call_expression function: (identifier) @call)
+(call_expression function: (scoped_identifier) @call)
+(call_expression function: (field_expression field: (field_identifier) @member))
+(call_expression function: (generic_function function: (identifier) @call))
+(call_expression function: (generic_function function: (scoped_identifier) @call))
+(call_expression function: (generic_function function: (field_expression field: (field_identifier) @member)))
+(token_tree (identifier) @token)
+(arguments (identifier) @ref)
+(arguments (scoped_identifier) @ref)
+(field_initializer value: (identifier) @ref)
+(field_initializer value: (scoped_identifier) @ref)
+(shorthand_field_initializer (identifier) @ref)
+(let_declaration value: (identifier) @ref)
+(let_declaration value: (scoped_identifier) @ref)
+(assignment_expression right: (identifier) @ref)
+(array_expression (identifier) @ref)
+(tuple_expression (identifier) @ref)
+(return_expression (identifier) @ref)
+(block (identifier) @ref)
+(parameter pattern: (identifier) @bind)
+(closure_parameters (identifier) @bind)
+(let_declaration pattern: (identifier) @bind)
+(tuple_pattern (identifier) @bind)
+(tuple_struct_pattern (identifier) @bind)
+"
+
+priv const RES_QUERY: str = r"
+(ERROR) @error
+(MISSING) @error
+(let_binding pattern: (value_identifier) @name body: (function)) @function
+(source_file (let_declaration (let_binding pattern: (value_identifier) @name) @variable))
+(module_binding definition: (block (let_declaration (let_binding pattern: (value_identifier) @name) @variable)))
+(external_declaration (value_identifier) @name) @function
+(type_binding name: (type_identifier) @name) @type
+(module_binding name: (module_identifier) @name) @module
+(exception_declaration (variant_identifier) @name) @exception
+(call_expression function: (value_identifier) @call)
+(call_expression function: (value_identifier_path) @call)
+(pipe_expression (_) (value_identifier) @call)
+(pipe_expression (_) (value_identifier_path) @call)
+(jsx_opening_element name: (nested_jsx_identifier) @jsx)
+(jsx_opening_element name: (jsx_identifier) @jsx)
+(jsx_self_closing_element name: (nested_jsx_identifier) @jsx)
+(jsx_self_closing_element name: (jsx_identifier) @jsx)
+(arguments (value_identifier) @ref)
+(arguments (value_identifier_path) @ref)
+(labeled_argument value: (value_identifier) @ref)
+(labeled_argument value: (value_identifier_path) @ref)
+(record_field (property_identifier) (value_identifier) @ref)
+(record_field (property_identifier) (value_identifier_path) @ref)
+(let_binding body: (value_identifier) @ref)
+(let_binding body: (value_identifier_path) @ref)
+(array (value_identifier) @ref)
+(array (value_identifier_path) @ref)
+(tuple (value_identifier) @ref)
+(tuple (value_identifier_path) @ref)
+(ternary_expression consequence: (value_identifier) @ref)
+(ternary_expression alternative: (value_identifier) @ref)
+(jsx_expression (value_identifier) @ref)
+(jsx_expression (value_identifier_path) @ref)
+(parameter (value_identifier) @bind)
+(function parameter: (value_identifier) @bind)
+(let_binding pattern: (value_identifier) @bind)
+(tuple_pattern (value_identifier) @bind)
+(array_pattern (value_identifier) @bind)
+(record_pattern (value_identifier) @bind)
+(variant_pattern (formal_parameters (value_identifier) @bind))
+(labeled_argument label: (value_identifier) @ref !value)
+(labeled_parameter (value_identifier) @bind)
+"
+
+priv const C_QUERY: str = r"
+(ERROR) @error
+(MISSING) @error
+(function_definition declarator: (function_declarator declarator: (identifier) @name)) @function
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @function
+(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name)))) @function
+(struct_specifier name: (type_identifier) @name body: (_)) @struct
+(enum_specifier name: (type_identifier) @name body: (_)) @enum
+(union_specifier name: (type_identifier) @name body: (_)) @union
+(type_definition declarator: (type_identifier) @name) @type
+(preproc_def name: (identifier) @name) @macro
+(preproc_function_def name: (identifier) @name) @macro
+(translation_unit (declaration declarator: (init_declarator declarator: (identifier) @name)) @variable)
+(translation_unit (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @variable)
+(call_expression function: (identifier) @call)
+(call_expression function: (field_expression field: (field_identifier) @member))
+(argument_list (identifier) @ref)
+(initializer_pair value: (identifier) @ref)
+(initializer_list (identifier) @ref)
+(init_declarator value: (identifier) @ref)
+(assignment_expression right: (identifier) @ref)
+(pointer_expression argument: (identifier) @ref)
+(return_statement (identifier) @ref)
+(parameter_declaration declarator: (identifier) @bind)
+(parameter_declaration declarator: (pointer_declarator declarator: (identifier) @bind))
+(declaration declarator: (identifier) @bind)
+(declaration declarator: (pointer_declarator declarator: (identifier) @bind))
+(declaration declarator: (init_declarator declarator: (identifier) @bind))
+(declaration declarator: (init_declarator declarator: (pointer_declarator declarator: (identifier) @bind)))
+"
+
+priv const GO_QUERY: str = r"
+(ERROR) @error
+(MISSING) @error
+(function_declaration name: (identifier) @name) @function
+(method_declaration name: (field_identifier) @name) @method
+(type_spec name: (type_identifier) @name type: (struct_type)) @struct
+(type_spec name: (type_identifier) @name type: (interface_type)) @interface
+(type_spec name: (type_identifier) @name type: [(type_identifier) (function_type) (map_type) (slice_type) (array_type) (pointer_type) (qualified_type) (channel_type) (generic_type)]) @type
+(type_alias name: (type_identifier) @name) @type
+(source_file (const_declaration (const_spec name: (identifier) @name) @const))
+(source_file (var_declaration (var_spec name: (identifier) @name) @variable))
+(source_file (var_declaration (var_spec_list (var_spec name: (identifier) @name) @variable)))
+(call_expression function: (identifier) @call)
+(call_expression function: (selector_expression field: (field_identifier) @member))
+(argument_list (identifier) @ref)
+(keyed_element (literal_element) (literal_element (identifier) @ref))
+(short_var_declaration right: (expression_list (identifier) @ref))
+(return_statement (expression_list (identifier) @ref))
+(parameter_declaration name: (identifier) @bind)
+(short_var_declaration left: (expression_list (identifier) @bind))
+"
+
+priv const JAVA_QUERY: str = r"
+(ERROR) @error
+(MISSING) @error
+(method_declaration name: (identifier) @name) @method
+(constructor_declaration name: (identifier) @name) @method
+(class_declaration name: (identifier) @name) @class
+(record_declaration name: (identifier) @name) @class
+(interface_declaration name: (identifier) @name) @interface
+(annotation_type_declaration name: (identifier) @name) @interface
+(enum_declaration name: (identifier) @name) @enum
+(method_invocation !object name: (identifier) @call)
+(method_invocation object: (_) name: (identifier) @member)
+(object_creation_expression type: (type_identifier) @call)
+(method_reference (identifier) @ref .)
+"
+
+pub struct Grammar {
+    lang: tree_sitter.Language,
+    query: tree_sitter.Query,
+}
+
+pub fn Grammar.open(name: str, jsx: bool) -> Grammar needs { std.sys.Fs, std.sys.Random } fails { tree_sitter.BadTable, tree_sitter.BadQuery, std.sys.IoError } {
+    let lang = tree_sitter.load_language(std.sys.Fs.read("$GRAMMAR_DIR/$name.bstb")?.view_of())?
+    let text = if name == "rust" { RUST_QUERY.clone() } else if name == "rescript" { RES_QUERY.clone() } else if name == "c" { C_QUERY.clone() } else if name == "go" { GO_QUERY.clone() } else if name == "java" { JAVA_QUERY.clone() } else if jsx { "$QUERY$TS_REFS$JSX_QUERY$JSX_REFS" } else { "$QUERY$TS_REFS" }
+    let query = tree_sitter.query_new(lang, text)?
+    Grammar { lang, query }
+}
+
+priv struct Scope {
+    start: u32,
+    end: u32,
+    line: u64,
+    kind: str,
+    name: str,
+}
+
+priv struct Site {
+    at: u32,
+    line: u64,
+    name: str,
+    tag: str,
+    of: str,
+}
+
+/// 1-based line of byte `at`, given the offsets of every newline.
+priv fn line_of(newlines: [u64], at: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = newlines.len()) {
+        if lo == hi { break lo + 1 }
+        let mid = (lo + hi) / 2
+        if newlines[mid] < at { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+pub fn extract_tree(g: Grammar, src: [u8], ts_like: bool) -> Extract fails { std.Malformed } {
+    let parser = tree_sitter.parser_new()
+    let _ = tree_sitter.parser_set_scanner(mut parser, g.lang)
+    let tree = tree_sitter.parse_fresh(mut parser, g.lang, src)
+    let out = Extract { recs: [], bad_line: 0 }
+    if tree_sitter.tree_root(tree).is_none() {
+        out.bad_line = 1
+        return out
+    }
+    let newlines: Vec<u64> = []
+    for i in 0..src.len() {
+        if src[i] == '\n' { newlines.push(i) }
+    }
+    let scopes: Vec<Scope> = []
+    let sites: Vec<Site> = []
+    let binds: Vec<Site> = []
+    let params = Set.new<str>()
+    let destructured = Set.new<str>()
+    let dynamic: Vec<Span> = []
+    // `f({ operation: async () => {} })`: defined, but not the name its calls are attributed to
+    let callbacks = Set.new<u32>()
+    // Rust impl blocks: they hold methods but are not definitions
+    let impls: Vec<Scope> = []
+    let types = types_new()
+    let cursor = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec_root(mut cursor, tree)
+    while tree_sitter.query_cursor_next_match(mut cursor, g.query, tree, g.lang) is .Some(m) {
+        let name = ""
+        let kind = ""
+        let name_at: u32 = 0
+        let tag_of = "C"
+        let start: u32 = 0
+        let end: u32 = 0
+        let owner = ""
+        let recv = ""
+        let decl = Decl { at: 0, end: 0, name: "", types: "", value_at: 0, value: "", lib: false }
+        for cap in tree_sitter.query_cursor_captures(cursor, m) {
+            let tag = std.text.from_utf8_slice(tree_sitter.query_capture_name(g.query, cap.capture))?
+            let from = cap.node.start_byte
+            let to = cap.node.end_byte
+            if tag == "error" {
+                let at = line_of(newlines.view_of(), from.to_u64())
+                if out.bad_line == 0 || at < out.bad_line { out.bad_line = at }
+            } else if tag == "name" || tag == "call" || tag == "jsx" || tag == "member" || tag == "ref" || tag == "token" {
+                if tag == "member" { tag_of = "M" }
+                if tag == "ref" { tag_of = "R" }
+                let text = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+                // lowercase JSX elements are HTML tags, not components
+                if tag == "jsx" && text.len() > 0 && text.byte(0) >= 'a' && text.byte(0) <= 'z' { continue }
+                // Rust macro arguments are unparsed tokens: a name followed by `(` is a call, else a reference
+                if tag == "token" {
+                    let next = to.to_u64()
+                    if next < src.len() && src[next] == '(' {
+                        tag_of = if from > 0 && src[from.to_u64() - 1] == '.' { "M" } else { "C" }
+                    } else { continue }
+                }
+                name = text.replace("::", ".")
+                name_at = from
+                if tag != "name" { kind = "call" }
+            } else if tag == "callback" {
+                let _ = callbacks.insert(from)
+            } else if tag == "owner" {
+                let text = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+                // `Box<T>` and `Box` are the same type
+                owner = text.split("<")[0].clone()
+            } else if tag == "bind" || tag == "param" || tag == "destr" {
+                let text = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+                if tag == "destr" { let _ = destructured.insert(text.clone()) }
+                if tag == "param" { let _ = params.insert("$from") }
+                binds.push(Site { at: from, line: line_of(newlines.view_of(), from.to_u64()), name: text, tag: "", of: "" })
+            } else if tag == "recv" {
+                recv = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+            } else if tag == "object" {
+                types.objects.push(Span { start: from, end: to })
+            } else if tag == "dyn" {
+                dynamic.push(Span { start: from, end: to })
+            } else if tag == "heritage" {
+                types.heritage.push(Named { start: from, end: to, names: type_names(std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?) })
+            } else if tag == "fsig" {
+                types.fields.push(Site { at: from, line: line_of(newlines.view_of(), from.to_u64()), name: std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?, tag: "", of: "" })
+            } else if tag == "cast" {
+                let text = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+                let parts = text.split(if text.contains(" satisfies ") { " satisfies " } else { " as " })
+                if parts.len() > 1 { types.holders.push(Named { start: from, end: to, names: type_names(parts[parts.len() - 1]) }) }
+            } else if tag == "dname" {
+                decl.name = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+            } else if tag == "dtype" {
+                let text = std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?
+                decl.lib = is_library_type(text)
+                decl.types = type_names(text)
+            } else if tag == "dval" {
+                decl.value_at = from
+                let head = std.num.min(to.to_u64(), from.to_u64() + 160)
+                let cut = head
+                while cut > from.to_u64() && cut < src.len() && src[cut] >= 128 && src[cut] < 192 { cut -= 1 }
+                decl.value = std.text.from_utf8_slice(src[from.to_u64()..cut])?
+            } else if tag == "decl" {
+                decl.at = from
+                decl.end = to
+            } else if tag == "rtype" {
+                owner = ""
+                decl.types = type_names(std.text.from_utf8_slice(src[from.to_u64()..to.to_u64()])?)
+            } else if tag == "holder" {
+                types.holders.push(Named { start: from, end: to, names: decl.types.clone() })
+            } else {
+                kind = tag
+                start = from
+                end = to
+            }
+        }
+        if !decl.name.is_empty() {
+            if !decl.types.is_empty() { types.holders.push(Named { start: decl.at, end: decl.end, names: decl.types.clone() }) }
+            types.decls.push(move decl)
+            continue
+        }
+        if !owner.is_empty() {
+            impls.push(Scope { start, end, line: 0, kind: "impl", name: owner })
+            continue
+        }
+        if name.is_empty() { continue }
+        let line = line_of(newlines.view_of(), name_at.to_u64())
+        if kind == "call" {
+            sites.push(Site { at: name_at, line, name, tag: tag_of.clone(), of: recv })
+        } else {
+            scopes.push(Scope { start, end, line, kind, name })
+        }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { out.bad_line = 1 }
+    let typed = ts_like
+    // names attributed to and shadowing: callbacks are neither
+    let named: Vec<Scope> = []
+    for s in scopes {
+        if s.kind != "method" || !callbacks.contains(s.start) { named.push(s.clone()) }
+    }
+    let classes: Vec<Scope> = []
+    for s in named {
+        if s.kind == "class" || s.kind == "interface" || s.kind == "type" { classes.push(s.clone()) }
+    }
+    for site in sites {
+        if site.tag == "R" || site.tag == "C" && typed {
+            // a call of a parameter is not a call of the function sharing its name
+            let only = if site.tag == "C" { params_of(binds.view_of(), params) } else { binds_outside(binds.view_of(), dynamic.view_of()) }
+            if shadowed(only.view_of(), named.view_of(), site.name, site.at) { continue }
+        }
+        // innermost function-like definition around the call
+        let inside = "<top>"
+        let best: u32 = std.u32.MAX
+        for s in named {
+            let holds = s.kind == "function" || s.kind == "method" || s.kind == "class" || s.kind == "variable" || s.kind == "const"
+            if holds && s.start <= site.at && site.at < s.end && s.end - s.start < best {
+                best = s.end - s.start
+                inside = s.name.clone()
+            }
+        }
+        // `this.x()` / `self.x()` with `x` in the enclosing class or impl; otherwise it stays a member call
+        let own = site.tag == "M" && own_receiver(src, site.at.to_u64()) && in_owner(named.view_of(), impls.view_of(), site.name, site.at)
+        let tag: str = if own { "S" } else { site.tag.clone() }
+        let of = if !typed { "" } else if tag == "M" || tag == "S" { receiver(types, classes.view_of(), named.view_of(), site.of, site.at) } else if destructured.contains(site.name.clone()) { "d" } else { "" }
+        out.recs.push(Rec { tag, line: site.line, end: site.line, name: site.name.clone(), info: inside, of })
+    }
+    if typed {
+        for f in types.fields {
+            if innermost(classes.view_of(), f.at) is .Some(c) { out.recs.push(Rec { tag: "F", line: f.line, end: f.line, name: f.name.clone(), info: "field", of: c.name.clone() }) }
+        }
+    }
+    for s in scopes {
+        // `const f = () => {}` at top level matches both as a function and as a variable
+        if s.kind == "variable" && (scopes.view_of().any { o => o.kind == "function" && o.line == s.line && o.name == s.name }) { continue }
+        let kind = if s.kind == "signature" { "function" } else if s.kind == "variable" { "const" } else { s.kind.clone() }
+        // `end` is exclusive, and a C `#define` node takes its newline with it
+        let end = line_of(newlines.view_of(), if s.end > s.start { (s.end - 1).to_u64() } else { s.start.to_u64() })
+        let of = if typed { owners(types, classes.view_of(), named.view_of(), newlines.view_of(), s, callbacks.contains(s.start) && s.kind == "method") } else { "" }
+        out.recs.push(Rec { tag: "D", line: s.line, end, name: s.name.clone(), info: kind, of })
+    }
+    out
+}
+
+priv struct Span {
+    start: u32,
+    end: u32,
+}
+
+priv struct Named {
+    start: u32,
+    end: u32,
+    names: str,
+}
+
+priv struct Decl {
+    at: u32,
+    end: u32,
+    name: str,
+    types: str,
+    value_at: u32,
+    value: str,
+    // the declared type itself is a library one, whatever it holds
+    lib: bool,
+}
+
+priv struct Types {
+    objects: Vec<Span>,
+    heritage: Vec<Named>,
+    holders: Vec<Named>,
+    decls: Vec<Decl>,
+    fields: Vec<Site>,
+}
+
+priv fn types_new() -> Types { Types { objects: [], heritage: [], holders: [], decls: [], fields: [] } }
+
+priv fn is_wrapper(w: str) -> bool {
+    let list: Vec<str> = ["Promise", "PromiseLike", "ResultAsync", "Result", "Array", "ReadonlyArray", "Readonly", "Partial", "Required", "Record", "Omit", "Pick", "NonNullable", "Awaited", "ReturnType", "Parameters", "Map", "Set"]
+    list.contains(w.clone())
+}
+
+/// The named types written in a type: `Column<T>[] | null` gives `Column`.
+priv fn type_names(text: str) -> str {
+    let out: Vec<str> = []
+    let word = ""
+    for c in "$text ".chars() {
+        if c < 128 && (c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+            word.push_char(c)
+            continue
+        }
+        if word.len() > 1 && word.byte(0) >= 'A' && word.byte(0) <= 'Z' && !is_wrapper(word) && !out.contains(word.clone()) && out.len() < 6 { out.push(word.clone()) }
+        word = ""
+    }
+    std.text.join(out, " ")
+}
+
+/// A type whose members are the language's or the platform's, never this repo's.
+priv fn is_library_type(annotation: str) -> bool {
+    let text: str = annotation.replace(":", " ").trim().clone()
+    if text.ends_with("[]") { return true }
+    let head: str = text.split("<")[0].clone()
+    let list: Vec<str> = ["string", "number", "boolean", "bigint", "Map", "Set", "WeakMap", "WeakSet", "Array", "ReadonlyArray", "Date", "RegExp", "Uint8Array", "Buffer", "FormData", "Headers", "URL", "URLSearchParams", "Response", "Request", "AbortController", "WebSocket", "Promise"]
+    list.contains(head)
+}
+
+priv fn is_global(w: str) -> bool {
+    let list: Vec<str> = ["Map", "Set", "Array", "Object", "JSON", "Math", "console", "Promise", "Date", "Number", "String", "Boolean", "Reflect", "Buffer", "process", "window", "document", "localStorage", "sessionStorage", "navigator", "Intl", "URL", "crypto", "Symbol", "RegExp", "Error", "history", "location", "performance", "globalThis", "Bun", "BigInt", "Uint8Array"]
+    list.contains(w.clone())
+}
+
+/// The smallest of `scopes` around byte `at`.
+priv fn innermost(scopes: [Scope], at: u32) -> Option<Scope> {
+    let best: Option<Scope> = .None
+    let size: u32 = std.u32.MAX
+    for s in scopes {
+        if s.start <= at && at < s.end && s.end - s.start < size {
+            size = s.end - s.start
+            best = .Some(s.clone())
+        }
+    }
+    best
+}
+
+/// A class or interface name followed by what it extends and implements.
+priv fn family_of(t: Types, c: Scope) -> str {
+    let out = c.name.clone()
+    for h in t.heritage {
+        // only the clause of this very class, not of one nested in its body
+        if h.start < c.start || h.end > c.end || h.names.is_empty() { continue }
+        let nested = t.heritage.view_of().any { o => o.start >= c.start && o.start < h.start && h.start < o.end }
+        if !nested { out.push(" ${h.names}") }
+        break
+    }
+    out
+}
+
+/// The smallest typed thing (declaration, return type, cast, type argument) around `at`.
+priv fn contextual(t: Types, at: u32) -> str {
+    let names = ""
+    let size: u32 = std.u32.MAX
+    for h in t.holders {
+        if h.start <= at && at < h.end && h.end - h.start < size && !h.names.is_empty() {
+            size = h.end - h.start
+            names = h.names.clone()
+        }
+    }
+    names
+}
+
+/// `of` of a definition: how a call can reach it.
+priv fn owners(t: Types, classes: [Scope], named: [Scope], newlines: [u64], s: Scope, callback: bool) -> str {
+    if s.kind == "class" || s.kind == "interface" || s.kind == "type" { return "" }
+    let flags: Vec<str> = []
+    let object: Option<Span> = .None
+    let size: u32 = std.u32.MAX
+    for o in t.objects {
+        if o.start < s.start && s.start < o.end && o.end - o.start < size {
+            size = o.end - o.start
+            object = .Some(Span { start: o.start, end: o.end })
+        }
+    }
+    let class = innermost(classes, s.start)
+    if s.kind == "signature" {
+        flags.push("@sig")
+        if class is .Some(c) { flags.push(c.name.clone()) }
+    } else if s.kind == "method" {
+        flags.push("@m")
+        if callback { flags.push("@cb") }
+        let in_object = if object is .Some(o) { if class is .Some(c) { o.end - o.start < c.end - c.start } else { true } } else { false }
+        if in_object {
+            if object is .Some(o) {
+                let held = false
+                for d in t.decls {
+                    // the declaration whose value is this object, maybe behind a call or a paren
+                    if d.value_at <= o.start && o.end <= d.end && o.start - d.value_at < 48 && d.value_at != 0 {
+                        flags.push(d.name.clone())
+                        held = true
+                    }
+                }
+                let ctx = contextual(t, o.start)
+                if !ctx.is_empty() { flags.push(ctx) }
+            }
+        } else if class is .Some(c) {
+            flags.push(family_of(t, c))
+        }
+    } else {
+        // a function declared inside another is only visible there
+        let around: Vec<Scope> = []
+        for o in named {
+            if (o.kind == "function" || o.kind == "method") && o.start < s.start && s.end <= o.end && !(o.line == s.line && o.name == s.name) { around.push(o.clone()) }
+        }
+        if innermost(around.view_of(), s.start) is .Some(o) { flags.push("@in:${line_of(newlines, o.start.to_u64())}-${line_of(newlines, (o.end - 1).to_u64())}") }
+    }
+    std.text.join(flags, " ")
+}
+
+/// The declaration of `name` seen from `at`: the last one before it in the smallest function around.
+priv fn declared(t: Types, named: [Scope], name: str, at: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let size: u32 = std.u32.MAX
+    let pos: u32 = 0
+    for i in 0..t.decls.len() {
+        if t.decls[i].name != name { continue }
+        let from: u32 = 0
+        let to: u32 = std.u32.MAX
+        for s in named {
+            if (s.kind == "function" || s.kind == "method" || s.kind == "class") && s.start <= t.decls[i].at && t.decls[i].at < s.end && s.end - s.start < to - from {
+                from = s.start
+                to = s.end
+            }
+        }
+        if !(from <= at && at < to) { continue }
+        let d = t.decls[i].at
+        if to - from < size || to - from == size && d <= at && d >= pos {
+            size = to - from
+            pos = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn types_of(t: Types, named: [Scope], name: str, at: u32) -> str {
+    let .Some(i) = declared(t, named, name, at) else { return "" }
+    if t.decls[i].lib { return "lib" }
+    if !t.decls[i].types.is_empty() { return t.decls[i].types.clone() }
+    let v: str = t.decls[i].value.trim().clone()
+    if v.starts_with("await ") { v = v[6..v.len()].trim().clone() }
+    if v.starts_with("[") || v.starts_with("\"") || v.starts_with("'") || v.starts_with("`") { return "lib" }
+    if v.starts_with("new ") {
+        let rest: str = v[4..v.len()].clone()
+        let call: str = rest.split("(")[0].clone()
+        let bare: str = call.split("<")[0].clone()
+        let class: str = bare.trim().clone()
+        return if is_library_type(class) || is_global(class) { "lib" } else { class }
+    }
+    let parts = v.split(" as ")
+    if parts.len() > 1 { return type_names(parts[parts.len() - 1]) }
+    ""
+}
+
+/// `of` of a member call written `recv.name(..)`.
+priv fn receiver(t: Types, classes: [Scope], named: [Scope], recv: str, at: u32) -> str {
+    let text: str = recv.replace("?.", ".").replace("!", "").trim().clone()
+    if text.is_empty() { return "" }
+    if text.starts_with("[") || text.starts_with("\"") || text.starts_with("'") || text.starts_with("`") { return "lib" }
+    if text.starts_with("new ") && text.ends_with(")") && text.split(")").len() == 2 {
+        let rest: str = text[4..text.len()].clone()
+        let call: str = rest.split("(")[0].clone()
+        let bare: str = call.split("<")[0].clone()
+        let class: str = bare.trim().clone()
+        return if is_library_type(class) || is_global(class) { "lib" } else { class }
+    }
+    if text == "this" {
+        return if innermost(classes, at) is .Some(c) { family_of(t, c) } else { "" }
+    }
+    // a call or an index: only the function a call chain starts from
+    if text.ends_with(")") || text.ends_with("]") || text.contains("\n") {
+        let first: str = text.split("(")[0].clone()
+        let from: str = first.split(".")[0].trim().clone()
+        return if first.len() == text.len() || from.is_empty() { "" } else if is_global(from) { "lib" } else { "c:$from" }
+    }
+    // a field of this class: its declared type, wherever in the class it is declared
+    if text.starts_with("this.") && !text[5..text.len()].contains(".") {
+        let field: str = text[5..text.len()].clone()
+        if innermost(classes, at) is .Some(c) {
+            for d in t.decls {
+                if d.name == field && c.start <= d.at && d.at < c.end && !d.types.is_empty() { return if d.lib { "lib" } else { "v:$field ${d.types}" } }
+            }
+        }
+    }
+    let parts = text.split(".")
+    let head: str = parts[0].clone()
+    let last: str = parts[parts.len() - 1].clone()
+    if is_global(head) { return "lib" }
+    let types = types_of(t, named, last, at)
+    if types == "lib" { return "lib" }
+    if types.is_empty() { "v:$last" } else { "v:$last $types" }
+}
+
+priv fn params_of(binds: [Site], params: Set<str>) -> Vec<Site> {
+    let out: Vec<Site> = []
+    for b in binds {
+        if params.contains("${b.at}") { out.push(Site { at: b.at, line: b.line, name: b.name.clone(), tag: "", of: "" }) }
+    }
+    out
+}
+
+/// Bindings minus `const { x } = await import(..)`, which is an import.
+priv fn binds_outside(binds: [Site], dynamic: [Span]) -> Vec<Site> {
+    let out: Vec<Site> = []
+    for b in binds {
+        if !(dynamic.any { d => d.start <= b.at && b.at < d.end }) { out.push(Site { at: b.at, line: b.line, name: b.name.clone(), tag: "", of: "" }) }
+    }
+    out
+}
+
+/// Whether the member name at `at` is written `this.name` or `self.name`.
+priv fn own_receiver(src: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && src[i - 1] <= ' ' { i -= 1 }
+    if i == 0 || src[i - 1] != '.' { return false }
+    i -= 1
+    while i > 0 && src[i - 1] <= ' ' { i -= 1 }
+    if i < 4 { return false }
+    let word = std.text.from_utf8_slice(src[i - 4..i]) catch { std.Malformed => { return false } }
+    if word != "this" && word != "self" { return false }
+    if i == 4 { return true }
+    let c = src[i - 5]
+    !(c == '.' || c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+}
+
+/// The class, trait or impl type around byte `at`; "" outside any.
+priv fn owner_of(scopes: [Scope], impls: [Scope], at: u32) -> str {
+    let name = ""
+    let best: u32 = std.u32.MAX
+    for list in [scopes, impls] {
+        for s in list {
+            if (s.kind == "class" || s.kind == "trait" || s.kind == "impl") && s.start <= at && at < s.end && s.end - s.start < best {
+                best = s.end - s.start
+                name = s.name.clone()
+            }
+        }
+    }
+    name
+}
+
+/// Whether the owner of `at` has a method `name` with a body, in any of its blocks in this file.
+priv fn in_owner(scopes: [Scope], impls: [Scope], name: str, at: u32) -> bool {
+    let owner = owner_of(scopes, impls, at)
+    !owner.is_empty() && scopes.any { s => (s.kind == "method" || s.kind == "function") && s.name == name && owner_of(scopes, impls, s.start) == owner }
+}
+
+/// Whether `name` at `at` is a parameter or a local value there, not the function of that name.
+priv fn shadowed(binds: [Site], scopes: [Scope], name: str, at: u32) -> bool {
+    for b in binds {
+        if b.name != name { continue }
+        // the binding holds for the innermost definition around it, the whole file at top level
+        let from: u32 = 0
+        let to: u32 = std.u32.MAX
+        for s in scopes {
+            if (s.kind == "function" || s.kind == "method") && s.start <= b.at && b.at < s.end && s.end - s.start < to - from {
+                from = s.start
+                to = s.end
+            }
+        }
+        // `const f = () => {}` declares the function itself
+        let declares = scopes.any { s => s.kind == "function" && s.name == name && s.line == b.line }
+        if !declares && from <= at && at < to { return true }
+    }
+    false
+}

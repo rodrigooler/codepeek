@@ -1,0 +1,1136 @@
+namespace codemap
+
+// Migration files read as text and folded in order: no SQL is run, no database is contacted.
+// Plain SQL (hand-written or drizzle-kit) under a `migrations` directory, and the `query("..")`
+// literals of TypeORM migration classes. What cannot be read is reported, never dropped.
+
+priv struct SqlTok {
+    text: str,
+    from: u64,
+    to: u64,
+    line: u64,
+}
+
+priv struct Stmt {
+    toks: Vec<SqlTok>,
+}
+
+priv struct Item {
+    name: str,
+    // "constraint", "index", "unique index", "policy", "trigger"
+    kind: str,
+    text: str,
+}
+
+priv struct Col {
+    name: str,
+    type_name: str,
+    not_null: bool,
+    default: str,
+    extra: str,
+}
+
+priv struct Table {
+    created: bool,
+    dropped: bool,
+    cols: Vec<Col>,
+    items: Vec<Item>,
+    rls: str,
+    // "file: what" in the order applied
+    history: Vec<str>,
+}
+
+priv struct Note {
+    at: str,
+    text: str,
+}
+
+/// What one set of migrations (one directory) folds to.
+priv struct Schema {
+    tables: Map<str, Table>,
+    // for the file being read
+    file: str,
+    here: str,
+    born: Vec<str>,
+    touched: Vec<str>,
+    risks: Vec<str>,
+    unknown: Vec<Note>,
+    unread: Vec<Note>,
+    conditional: bool,
+}
+
+priv fn schema_new() -> Schema {
+    Schema { tables: Map.new(), file: "", here: "", born: [], touched: [], risks: [], unknown: [], unread: [], conditional: false }
+}
+
+priv fn table_new() -> Table { Table { created: false, dropped: false, cols: [], items: [], rls: "", history: [] } }
+
+// ---- tokens
+
+priv fn dollar_tag(src: [u8], i: u64) -> u64 {
+    let j = i + 1
+    while j < src.len() && word_byte(src[j]) { j += 1 }
+    if j < src.len() && src[j] == '$' && !(i + 1 < j && src[i + 1] >= '0' && src[i + 1] <= '9') { j + 1 - i } else { 0 }
+}
+
+priv fn text_of(src: str, from: u64, to: u64) -> str {
+    let out: str = src[from..to].clone()
+    out
+}
+
+/// Statements of `src`, split at `;` and at drizzle's breakpoint comments.
+priv fn statements(src: str, first_line: u64) -> Vec<Stmt> {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let out: Vec<Stmt> = []
+    let toks: Vec<SqlTok> = []
+    let line = first_line
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        let start = i
+        let next: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
+        if c <= ' ' {
+            if c == '\n' { line += 1 }
+            i += 1
+            continue
+        }
+        if c == '-' && next == '-' {
+            while i < n && bytes[i] != '\n' { i += 1 }
+            if text_of(src, start, i).contains("statement-breakpoint") && toks.len() > 0 { out.push(Stmt { toks: std.mem.replace(mut toks, []) }) }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i += 2
+            while i < n && !(bytes[i] == '*' && i + 1 < n && bytes[i + 1] == '/') {
+                if bytes[i] == '\n' { line += 1 }
+                i += 1
+            }
+            i = std.num.min(i + 2, n)
+            continue
+        }
+        if c == ';' {
+            if toks.len() > 0 { out.push(Stmt { toks: std.mem.replace(mut toks, []) }) }
+            i += 1
+            continue
+        }
+        let at = line
+        if c == '\'' || c == '"' {
+            i += 1
+            while i < n {
+                if bytes[i] == c {
+                    if i + 1 < n && bytes[i + 1] == c {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                if bytes[i] == '\n' { line += 1 }
+                i += 1
+            }
+            i = std.num.min(i + 1, n)
+        } else if c == '$' && dollar_tag(bytes.view_of(), i) > 0 {
+            let len = dollar_tag(bytes.view_of(), i)
+            let tag = text_of(src, i, i + len)
+            let end = src.find_from(tag, i + len) catch { _ => n }
+            for k in i..end {
+                if bytes[k] == '\n' { line += 1 }
+            }
+            i = std.num.min(end + len, n)
+        } else if word_byte(c) || c >= 128 || c == '$' {
+            while i < n && (word_byte(bytes[i]) || bytes[i] >= 128 || bytes[i] == '$') { i += 1 }
+        } else {
+            i += 1
+        }
+        toks.push(SqlTok { text: text_of(src, start, i), from: start, to: i, line: at })
+    }
+    if toks.len() > 0 { out.push(Stmt { toks }) }
+    out
+}
+
+/// The lowercased word at `i`, "" past the end.
+priv fn kw(t: [SqlTok], i: u64) -> str {
+    if i < t.len() { lower(t[i].text) } else { "" }
+}
+
+priv fn is_at(t: [SqlTok], i: u64, words: str) -> bool {
+    let w = words.split(" ")
+    for k in 0..w.len() {
+        if kw(t, i + k) != w[k] { return false }
+    }
+    true
+}
+
+/// Past the words of `words` when they are at `i`.
+priv fn past(t: [SqlTok], i: u64, words: str) -> u64 {
+    if is_at(t, i, words) { i + words.split(" ").len() } else { i }
+}
+
+priv fn ident_of(word: str) -> str {
+    if word.len() >= 2 && word.byte(0) == '"' { text_of(word, 1, word.len() - 1) } else { lower(word) }
+}
+
+priv struct SqlName {
+    name: str,
+    next: u64,
+}
+
+/// A table or index name, `schema.name` or `name`; `public.` is dropped.
+priv fn name_at(t: [SqlTok], i: u64) -> SqlName {
+    if i >= t.len() { return SqlName { name: "", next: i } }
+    let name = ident_of(t[i].text)
+    let k = i + 1
+    while k + 1 < t.len() && t[k].text == "." {
+        name = if name == "public" { ident_of(t[k + 1].text) } else { "$name.${ident_of(t[k + 1].text)}" }
+        k += 2
+    }
+    SqlName { name, next: k }
+}
+
+/// The source of tokens `from..to`, on one line.
+priv fn span_text(src: str, t: [SqlTok], from: u64, to: u64) -> str {
+    if from >= to || to > t.len() { return "" }
+    let out = ""
+    for part in text_of(src, t[from].from, t[to - 1].to).split("\n") {
+        let p = part.trim()
+        if p.is_empty() || p.starts_with("--") { continue }
+        if !out.is_empty() && !out.ends_with("(") { out.push(" ") }
+        out.push(p)
+    }
+    out
+}
+
+/// Ends of the comma-separated items of `from..to`, at the depth of `from`.
+priv fn items(t: [SqlTok], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: u64 = 0
+    for i in from..to {
+        let w = t[i].text.clone()
+        if w == "(" || w == "[" { depth += 1 } else if (w == ")" || w == "]") && depth > 0 { depth -= 1 } else if w == "," && depth == 0 { out.push(i) }
+    }
+    out.push(to)
+    out
+}
+
+/// The index of the `)` closing the `(` at `open`.
+priv fn matching_paren(t: [SqlTok], open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..t.len() {
+        if t[i].text == "(" { depth += 1 } else if t[i].text == ")" {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    t.len()
+}
+
+// ---- columns and constraints
+
+priv fn stops_column(w: str) -> bool {
+    let list: Vec<str> = ["not", "null", "default", "primary", "references", "unique", "check", "constraint", "generated", "collate", "using"]
+    list.contains(w)
+}
+
+/// The next column clause after `from`, outside parentheses.
+priv fn clause_end(t: [SqlTok], from: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    for i in from..to {
+        let w = t[i].text.clone()
+        if w == "(" || w == "[" { depth += 1 } else if (w == ")" || w == "]") && depth > 0 { depth -= 1 } else if depth == 0 && i > from && stops_column(lower(w)) { return i }
+    }
+    to
+}
+
+priv fn column(src: str, t: [SqlTok], from: u64, to: u64) -> Col {
+    let c = Col { name: ident_of(t[from].text), type_name: "", not_null: false, default: "", extra: "" }
+    let i = clause_end(t, from + 1, to)
+    c.type_name = span_text(src, t, from + 1, i)
+    let extra: Vec<str> = []
+    while i < to {
+        if is_at(t, i, "not null") {
+            c.not_null = true
+            i += 2
+        } else if kw(t, i) == "null" {
+            i += 1
+        } else if kw(t, i) == "default" {
+            let end = clause_end(t, i + 1, to)
+            c.default = span_text(src, t, i + 1, end)
+            i = end
+        } else {
+            let end = clause_end(t, i + 1, to)
+            // `constraint x primary key` and `references t(id) on delete ..` stay together
+            if kw(t, i) == "primary" { c.not_null = true }
+            extra.push(span_text(src, t, i, end))
+            i = end
+        }
+    }
+    c.extra = std.text.join(extra, " ")
+    c
+}
+
+priv fn starts_constraint(t: [SqlTok], i: u64) -> bool {
+    let w = kw(t, i)
+    w == "constraint" || w == "foreign" || w == "exclude" || w == "primary" && kw(t, i + 1) == "key" || (w == "check" || w == "unique") && (kw(t, i + 1) == "(" || kw(t, i + 1) == "nulls")
+}
+
+/// A table constraint; unnamed ones get Postgres's name so a later DROP finds them.
+priv fn constraint(src: str, table: str, t: [SqlTok], from: u64, to: u64) -> Item {
+    if kw(t, from) == "constraint" {
+        return Item { name: ident_of(t[from + 1].text), kind: "constraint", text: span_text(src, t, from + 2, to) }
+    }
+    let short = table.split(".")
+    let base: str = short[short.len() - 1].clone()
+    let cols: Vec<str> = []
+    let open = from
+    while open < to && t[open].text != "(" { open += 1 }
+    let close = std.num.min(matching_paren(t, open), to)
+    for i in std.num.min(open + 1, close)..close {
+        if t[i].text != "," { cols.push(ident_of(t[i].text)) }
+    }
+    let joined = std.text.join(cols, "_")
+    let w = kw(t, from)
+    let name = if w == "primary" { "${base}_pkey" } else if w == "unique" { "${base}_${joined}_key" } else if w == "foreign" { "${base}_${joined}_fkey" } else if w == "check" { "${base}_check" } else { "${base}_excl" }
+    Item { name, kind: "constraint", text: span_text(src, t, from, to) }
+}
+
+// ---- applying statements
+
+priv fn risk(mut s: Schema, what: str) {
+    let row = if s.conditional { "$what (in a DO block)" } else { what.clone() }
+    if !s.risks.contains(row.clone()) { s.risks.push(row) }
+}
+
+priv fn touch(mut s: Schema, table: str, what: str) {
+    if !s.touched.contains(table.clone()) { s.touched.push(table.clone()) }
+    let t = s.tables.lookup(table) ?? table_new()
+    let row = if s.conditional { "${s.file}: $what (in a DO block, may be conditional)" } else { "${s.file}: $what" }
+    if !t.history.contains(row.clone()) { t.history.push(row) }
+    s.tables.insert(table.clone(), t)
+}
+
+priv fn unknown(mut s: Schema, line: u64, why: str, text: str) {
+    let shown = redacted("x.sql", [text.clone()])[0].clone()
+    let cut = if shown.len() > 110 { "${text_of(shown, 0, shown.floor_char_boundary(110))}..." } else { shown }
+    s.unknown.push(Note { at: "${s.here}:$line", text: "$why: $cut" })
+}
+
+priv fn drop_item(mut t: Table, name: str, constraint: bool) -> bool {
+    for i in 0..t.items.len() {
+        if t.items[i].name == name && (t.items[i].kind == "constraint") == constraint {
+            try { let _ = t.items.remove(i)? } catch { std.NotFound { .. } => {} }
+            return true
+        }
+    }
+    false
+}
+
+priv fn mentions(text: str, column: str) -> bool {
+    let flat = text.replace("(", " ").replace(")", " ").replace(",", " ").replace("\"", " ")
+    " $flat ".contains(" $column ")
+}
+
+/// One action of `ALTER TABLE name a, b, ..`; false when it cannot be read.
+priv fn alter(mut s: Schema, name: str, src: str, t: [SqlTok], from: u64, to: u64) -> bool {
+    let tab = s.tables.lookup(name) ?? table_new()
+    let fresh = s.born.contains(name.clone())
+    let what = ""
+    let known = true
+    let i = from
+    let w = kw(t, i)
+    if w == "add" && starts_constraint(t, i + 1) {
+        let c = constraint(src, name, t, i + 1, to)
+        what = "add constraint ${c.name}"
+        let _ = drop_item(mut tab, c.name, true)
+        tab.items.push(c)
+    } else if w == "add" {
+        i = past(t, past(t, i + 1, "column"), "if not exists")
+        if i >= to { return false }
+        let c = column(src, t, i, to)
+        what = "add column ${c.name}"
+        let low = lower(c.type_name)
+        if c.not_null && c.default.is_empty() && !fresh && !low.contains("serial") && !lower(c.extra).contains("generated") { risk(mut s, "add NOT NULL column without default: $name.${c.name}") }
+        if !(tab.cols.view_of().any { o => o.name == c.name }) { tab.cols.push(c) }
+    } else if w == "drop" && kw(t, i + 1) == "constraint" {
+        let item = ident_of(t[std.num.min(past(t, i + 2, "if exists"), to - 1)].text)
+        what = "drop constraint $item"
+        if !drop_item(mut tab, item, true) && tab.created { what = "drop constraint $item (not declared by name; an inline column clause above may be stale)" }
+    } else if w == "drop" {
+        i = past(t, past(t, i + 1, "column"), "if exists")
+        if i >= to { return false }
+        let col = ident_of(t[i].text)
+        what = "drop column $col"
+        if !fresh { risk(mut s, "drop column: $name.$col") }
+        for k in 0..tab.cols.len() {
+            if tab.cols[k].name == col {
+                try { let _ = tab.cols.remove(k)? } catch { std.NotFound { .. } => {} }
+                break
+            }
+        }
+        let kept: Vec<Item> = []
+        for item in tab.items {
+            if !(item.kind != "policy" && item.kind != "trigger" && mentions(item.text, col)) { kept.push(item.clone()) }
+        }
+        tab.items = kept
+    } else if w == "alter" && kw(t, i + 1) != "constraint" {
+        i = past(t, i + 1, "column")
+        if i + 1 >= to { return false }
+        let col = ident_of(t[i].text)
+        let at = std.u64.MAX
+        for k in 0..tab.cols.len() {
+            if tab.cols[k].name == col { at = k }
+        }
+        let c = if at == std.u64.MAX { Col { name: col.clone(), type_name: "?", not_null: false, default: "", extra: "" } } else { tab.cols[at].clone() }
+        let op = past(t, i + 1, "set data")
+        if kw(t, i + 1) == "type" || kw(t, op) == "type" {
+            let start = if kw(t, op) == "type" { op + 1 } else { i + 2 }
+            c.type_name = span_text(src, t, start, clause_end(t, start, to))
+            what = "change type of $col to ${c.type_name}"
+            if !fresh { risk(mut s, "type change: $name.$col to ${c.type_name}") }
+        } else if is_at(t, i + 1, "set not null") {
+            c.not_null = true
+            what = "set not null on $col"
+            if !fresh { risk(mut s, "set NOT NULL: $name.$col") }
+        } else if is_at(t, i + 1, "drop not null") {
+            c.not_null = false
+            what = "drop not null on $col"
+        } else if is_at(t, i + 1, "set default") {
+            c.default = span_text(src, t, i + 3, to)
+            what = "set default on $col"
+        } else if is_at(t, i + 1, "drop default") {
+            c.default = ""
+            what = "drop default on $col"
+        } else if kw(t, i + 1) == "add" || kw(t, i + 1) == "drop" {
+            what = "${kw(t, i + 1)} ${kw(t, i + 2)} on $col"
+        } else if is_at(t, i + 1, "set statistics") || is_at(t, i + 1, "set storage") || is_at(t, i + 1, "set (") {
+            what = "tune $col"
+        } else {
+            known = false
+        }
+        if at != std.u64.MAX { tab.cols[at] = c }
+    } else if w == "rename" && kw(t, i + 1) == "to" {
+        let fresh_name = ident_of(t[std.num.min(i + 2, to - 1)].text)
+        let renamed = if name.contains(".") { "${name.split(".")[0]}.$fresh_name" } else { fresh_name }
+        tab.history.push("${s.file}: rename $name to $renamed")
+        s.tables.insert(renamed.clone(), tab)
+        s.tables.insert(name.clone(), table_new())
+        let _ = s.tables.remove(name)
+        if !s.touched.contains(name.clone()) { s.touched.push(name.clone()) }
+        if !s.touched.contains(renamed.clone()) { s.touched.push(renamed) }
+        return true
+    } else if w == "rename" && kw(t, i + 1) == "constraint" {
+        let a = ident_of(t[std.num.min(i + 2, to - 1)].text)
+        let b = ident_of(t[to - 1].text)
+        what = "rename constraint $a to $b"
+        for k in 0..tab.items.len() {
+            if tab.items[k].name == a { tab.items[k].name = b.clone() }
+        }
+    } else if w == "rename" {
+        i = past(t, i + 1, "column")
+        if i + 2 >= to || kw(t, i + 1) != "to" { return false }
+        let a = ident_of(t[i].text)
+        let b = ident_of(t[i + 2].text)
+        what = "rename column $a to $b"
+        for k in 0..tab.cols.len() {
+            if tab.cols[k].name == a { tab.cols[k].name = b.clone() }
+        }
+        for k in 0..tab.items.len() { tab.items[k].text = tab.items[k].text.replace("\"$a\"", "\"$b\"") }
+    } else if w == "enable" || w == "disable" || w == "force" || w == "no" {
+        let words: Vec<str> = []
+        for k in i..to { words.push(kw(t, k)) }
+        what = std.text.join(words, " ")
+        if what.ends_with("row level security") { tab.rls = if w == "disable" { "disabled" } else if w == "force" { "enabled, forced" } else if w == "no" { "enabled" } else if tab.rls.contains("forced") { tab.rls.clone() } else { "enabled" } }
+    } else if w == "set" && kw(t, i + 1) == "schema" {
+        what = "set schema ${kw(t, i + 2)}"
+    } else if w == "validate" || w == "owner" || w == "set" || w == "reset" || w == "cluster" || w == "replica" || w == "alter" {
+        what = "$w ${kw(t, i + 1)}"
+    } else if w == "attach" || w == "detach" {
+        what = "$w partition ${name_at(t, i + 2).name}"
+    } else {
+        return false
+    }
+    s.tables.insert(name.clone(), tab)
+    touch(mut s, name, what)
+    known
+}
+
+priv fn create_table(mut s: Schema, src: str, t: [SqlTok], from: u64) -> bool {
+    let n = name_at(t, past(t, from, "if not exists"))
+    let name = n.name.clone()
+    // `if not exists` on a table already there changes nothing
+    if (s.tables.lookup(name) ?? table_new()).created && is_at(t, from, "if not exists") {
+        touch(mut s, name, "create if not exists (already there)")
+        return true
+    }
+    let tab = s.tables.lookup(name) ?? table_new()
+    tab.created = true
+    tab.dropped = false
+    tab.cols = []
+    tab.items = []
+    let ok = true
+    if n.next < t.len() && t[n.next].text == "(" {
+        let close = matching_paren(t, n.next)
+        let start = n.next + 1
+        for end in items(t, start, close) {
+            if start < end {
+                if starts_constraint(t, start) { tab.items.push(constraint(src, name, t, start, end)) } else if kw(t, start) == "like" { ok = false } else { tab.cols.push(column(src, t, start, end)) }
+            }
+            start = end + 1
+        }
+    } else {
+        // PARTITION OF, AS SELECT, OF type
+        ok = false
+    }
+    s.born.push(name.clone())
+    s.tables.insert(name.clone(), tab)
+    touch(mut s, name, "create table")
+    ok
+}
+
+priv fn owner_of_index(s: Schema, index: str) -> str {
+    for k in s.tables.keys_view() {
+        let t = s.tables.lookup(k) ?? table_new()
+        if (t.items.view_of().any { i => i.name == index && i.kind != "constraint" }) { return k.clone() }
+    }
+    ""
+}
+
+priv fn create_index(mut s: Schema, src: str, t: [SqlTok], unique: bool, from: u64) -> bool {
+    let concurrent = kw(t, from) == "concurrently"
+    let i = past(t, past(t, from, "concurrently"), "if not exists")
+    let index = if kw(t, i) == "on" { SqlName { name: "", next: i } } else { name_at(t, i) }
+    if kw(t, index.next) != "on" { return false }
+    let table = name_at(t, past(t, index.next + 1, "only"))
+    let tab = s.tables.lookup(table.name) ?? table_new()
+    let label = if index.name.is_empty() { "(unnamed)" } else { index.name.clone() }
+    if !concurrent && !s.born.contains(table.name.clone()) { risk(mut s, "non-concurrent index: $label on ${table.name}") }
+    let kind = if unique { "unique index" } else { "index" }
+    if !(tab.items.view_of().any({ o => o.name == label && o.kind != "constraint" })) {
+        tab.items.push(Item { name: label.clone(), kind: kind.clone(), text: span_text(src, t, table.next, t.len()) })
+    }
+    s.tables.insert(table.name.clone(), tab)
+    touch(mut s, table.name, "create $kind $label")
+    true
+}
+
+priv fn top_word(t: [SqlTok], from: u64, word: str) -> u64 {
+    let depth: u64 = 0
+    for i in from..t.len() {
+        if t[i].text == "(" { depth += 1 } else if t[i].text == ")" && depth > 0 { depth -= 1 } else if depth == 0 && lower(t[i].text) == word { return i }
+    }
+    t.len()
+}
+
+/// INSERT, UPDATE, DELETE, also behind a CTE.
+priv fn data(mut s: Schema, t: [SqlTok], at: u64) {
+    let verb = kw(t, at)
+    let i = if verb == "insert" || verb == "delete" { at + 2 } else { at + 1 }
+    let name = name_at(t, past(t, i, "only")).name
+    if verb != "insert" && top_word(t, at, "where") == t.len() { risk(mut s, "$verb without WHERE: $name") }
+    touch(mut s, name, "data: $verb")
+}
+
+priv fn harmless_statement(t: [SqlTok]) -> bool {
+    let first = kw(t, 0)
+    let harmless: Vec<str> = ["begin", "commit", "rollback", "set", "select", "savepoint", "release", "lock", "analyze", "vacuum", "reset", "show", "end", "explain", "values", "refresh", "reindex", "comment", "perform", "raise", "return", "declare", "if", "for", "loop", "exception", "when", "else", "elsif", "null", "notify", "cluster", "discard"]
+    if harmless.contains(first) { return true }
+    if first != "create" && first != "alter" && first != "drop" { return false }
+    let i = past(t, past(t, 1, "or replace"), "materialized")
+    let what = kw(t, i)
+    let list: Vec<str> = ["type", "function", "procedure", "view", "extension", "sequence", "role", "user", "group", "default", "domain", "publication", "subscription", "aggregate", "operator", "server", "collation", "statistics", "cast", "language", "event", "database", "foreign", "temp", "temporary"]
+    list.contains(what) || what == "schema" && first != "drop"
+}
+
+/// Applies one statement. Anything not understood is recorded as such.
+priv fn apply(mut s: Schema, src: str, t: [SqlTok]) {
+    if t.len() == 0 { return }
+    let line = t[0].line
+    let text = span_text(src, t, 0, std.num.min(t.len(), 40))
+    let ok = true
+    let first = kw(t, 0)
+    // a name built at run time cannot be followed
+    if t.any({ k => k.text == "$$" || k.text == "{" || k.text == "}" || k.text == "$" }) && (first == "create" || first == "alter" || first == "drop" || first == "update" || first == "delete" || first == "insert") {
+        unknown(mut s, line, "interpolated", text)
+        return
+    }
+    if first == "create" && (kw(t, 1) == "table" || kw(t, 1) == "unlogged" && kw(t, 2) == "table") {
+        ok = create_table(mut s, src, t, if kw(t, 1) == "table" { 2 } else { 3 })
+    } else if is_at(t, 0, "create index") {
+        ok = create_index(mut s, src, t, false, 2)
+    } else if is_at(t, 0, "create unique index") {
+        ok = create_index(mut s, src, t, true, 3)
+    } else if is_at(t, 0, "alter table") {
+        let n = name_at(t, past(t, past(t, 2, "if exists"), "only"))
+        let start = past(t, n.next, "*")
+        for end in items(t, start, t.len()) {
+            if start >= end || !alter(mut s, n.name, src, t, start, end) { ok = false }
+            start = end + 1
+        }
+    } else if is_at(t, 0, "drop table") {
+        let start = past(t, 2, "if exists")
+        for end in items(t, start, t.len()) {
+            let name = name_at(t, start).name
+            if !s.born.contains(name.clone()) { risk(mut s, "drop table: $name") }
+            let tab = s.tables.lookup(name) ?? table_new()
+            tab.cols = []
+            tab.items = []
+            tab.dropped = true
+            tab.created = false
+            s.tables.insert(name.clone(), tab)
+            touch(mut s, name, "drop table")
+            start = end + 1
+        }
+    } else if is_at(t, 0, "drop index") {
+        let i = past(t, past(t, 2, "concurrently"), "if exists")
+        for end in items(t, i, t.len()) {
+            let index = name_at(t, i).name
+            let owner = owner_of_index(s, index)
+            // an index nothing declared: no table to hang it on
+            if !owner.is_empty() {
+                let tab = s.tables.lookup(owner) ?? table_new()
+                let _ = drop_item(mut tab, index, false)
+                s.tables.insert(owner.clone(), tab)
+                touch(mut s, owner, "drop index $index")
+            } else {
+                unknown(mut s, line, "index not created by these migrations", text)
+            }
+            i = end + 1
+        }
+    } else if is_at(t, 0, "alter index") {
+        let i = past(t, 2, "if exists")
+        let index = name_at(t, i)
+        let owner = owner_of_index(s, index.name)
+        if is_at(t, index.next, "rename to") && !owner.is_empty() {
+            let tab = s.tables.lookup(owner) ?? table_new()
+            let renamed = name_at(t, index.next + 2).name
+            for k in 0..tab.items.len() {
+                if tab.items[k].name == index.name { tab.items[k].name = renamed.clone() }
+            }
+            s.tables.insert(owner.clone(), tab)
+            touch(mut s, owner, "rename index ${index.name} to $renamed")
+        } else {
+            ok = false
+        }
+    } else if (first == "create" || first == "drop" || first == "alter") && (kw(t, 1) == "policy" || kw(t, 1) == "trigger" || kw(t, 2) == "trigger") {
+        let kind = if kw(t, 1) == "policy" { "policy" } else { "trigger" }
+        let at = top_word(t, 2, "on")
+        let n = past(t, past(t, 1, "or replace"), "constraint")
+        let name = ident_of(t[std.num.min(past(t, past(t, n, kind), "if exists"), t.len() - 1)].text)
+        if at == t.len() {
+            ok = false
+        } else {
+            let table = name_at(t, at + 1).name
+            let tab = s.tables.lookup(table) ?? table_new()
+            let kept: Vec<Item> = []
+            for item in tab.items {
+                if !(item.kind == kind && item.name == name) { kept.push(item.clone()) }
+            }
+            if first != "drop" { kept.push(Item { name: name.clone(), kind: kind.clone(), text: "" }) }
+            tab.items = kept
+            s.tables.insert(table.clone(), tab)
+            touch(mut s, table, "$first $kind $name")
+        }
+    } else if is_at(t, 0, "insert into") || first == "update" || is_at(t, 0, "delete from") {
+        data(mut s, t, 0)
+    } else if first == "with" {
+        for verb in ["insert", "update", "delete"] {
+            let at = top_word(t, 1, verb)
+            if at < t.len() { data(mut s, t, at) }
+        }
+    } else if first == "truncate" {
+        let name = name_at(t, past(t, 1, "table")).name
+        risk(mut s, "truncate: $name")
+        touch(mut s, name, "data: truncate")
+    } else if first == "grant" || first == "revoke" {
+        // privileges do not change a table's shape
+    } else if first == "do" {
+        do_block(mut s, src, t)
+    } else if first == "drop" && kw(t, 1) == "schema" {
+        ok = false
+    } else if !harmless_statement(t) {
+        ok = false
+    }
+    if !ok { unknown(mut s, line, "not interpreted", text) }
+}
+
+/// The statements inside `DO $$ .. $$`: applied, and marked as possibly conditional.
+priv fn do_block(mut s: Schema, src: str, t: [SqlTok]) {
+    for k in t {
+        if !k.text.starts_with("$$") && !(k.text.len() > 1 && k.text.byte(0) == '$') { continue }
+        let tag = dollar_tag(std.bytes.of_str(k.text).view_of(), 0)
+        if tag == 0 || k.text.len() < tag * 2 { continue }
+        let body = text_of(k.text, tag, k.text.len() - tag)
+        let was = s.conditional
+        s.conditional = true
+        for stmt in statements(body, k.line) {
+            let words = stmt.toks.view_of()
+            for i in 0..words.len() {
+                if kw(words, i) == "execute" && kw(words, i + 1) != "function" && kw(words, i + 1) != "procedure" && kw(words, i + 1) != "on" {
+                    unknown(mut s, words[i].line, "dynamic SQL, not interpreted", span_text(body, words, i, std.num.min(words.len(), i + 30)))
+                    break
+                }
+                let ddl = is_at(words, i, "alter table") || is_at(words, i, "create table") || is_at(words, i, "create index") || is_at(words, i, "create unique index") || is_at(words, i, "drop table") || is_at(words, i, "drop index") || is_at(words, i, "create policy") || is_at(words, i, "create trigger") || is_at(words, i, "insert into") || is_at(words, i, "delete from") || is_at(words, i, "alter index") || kw(words, i) == "update" && kw(words, i + 2) == "set" || kw(words, i) == "truncate"
+                if ddl {
+                    let rest: Vec<SqlTok> = []
+                    for j in i..words.len() { rest.push(words[j].clone()) }
+                    apply(mut s, body, rest.view_of())
+                    break
+                }
+            }
+        }
+        s.conditional = was
+    }
+}
+
+// ---- files
+
+/// The offset past the string, template or comment starting at `i`; `i` when none starts there.
+priv fn skip_js(src: [u8], i: u64) -> u64 {
+    let n = src.len()
+    let c = src[i]
+    let j = i + 1
+    if c == '/' && j < n && src[j] == '/' {
+        while j < n && src[j] != '\n' { j += 1 }
+        return j
+    }
+    if c == '/' && j < n && src[j] == '*' {
+        while j + 1 < n && !(src[j] == '*' && src[j + 1] == '/') { j += 1 }
+        return std.num.min(j + 2, n)
+    }
+    if c != '"' && c != '\'' && c != '`' { return i }
+    while j < n && src[j] != c { j += if src[j] == '\\' { 2 } else { 1 } }
+    std.num.min(j + 1, n)
+}
+
+/// `${schema}."x"` is `"x"`: a schema chosen at run time does not rename the table.
+priv fn unqualified(sql: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < sql.len() {
+        let p = sql.find_from("$${", at) catch { _ => break }
+        let j = p + 2
+        let depth: u64 = 1
+        while j < sql.len() && depth > 0 {
+            if sql.byte(j) == '{' { depth += 1 }
+            if sql.byte(j) == '}' { depth -= 1 }
+            j += 1
+        }
+        at = j
+        let start = p
+        if start > 0 && sql.byte(start - 1) == '"' && j < sql.len() && sql.byte(j) == '"' {
+            start -= 1
+            j += 1
+        }
+        if j < sql.len() && sql.byte(j) == '.' && start >= done {
+            out.push(text_of(sql, done, start))
+            done = j + 1
+            at = done
+        }
+    }
+    out.push(text_of(sql, done, sql.len()))
+    out
+}
+
+/// The SQL literals of a TypeORM migration's `up` (and of its helpers); `down` is left out.
+priv fn typeorm(mut s: Schema, src: str) {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let skip = skip_js(bytes.view_of(), i)
+        let rest_down = bytes[i] == 'd' && i > 0 && !word_byte(bytes[i - 1]) && bytes[i - 1] != '.' && i + 5 <= n && text_of(src, i, i + 5) == "down("
+        if rest_down {
+            // past the parameters and the matching braces of the body
+            let depth: u64 = 0
+            let j = i
+            while j < n {
+                let over = skip_js(bytes.view_of(), j)
+                if over > j {
+                    for k in j..over {
+                        if bytes[k] == '\n' { line += 1 }
+                    }
+                    j = over
+                    continue
+                }
+                if bytes[j] == '\n' { line += 1 }
+                if bytes[j] == '{' { depth += 1 }
+                if bytes[j] == '}' && depth > 0 {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        if bytes[i] == '.' {
+            let j = i + 1
+            while j < n && word_byte(bytes[j]) { j += 1 }
+            let method = text_of(src, i + 1, j)
+            let owner = i
+            while owner > 0 && word_byte(bytes[owner - 1]) { owner -= 1 }
+            let runner = lower(text_of(src, owner, i)).contains("runner")
+            if j < n && (bytes[j] == '<' || bytes[j] == '(') && method == "query" {
+                while j < n && bytes[j] != '(' { j += 1 }
+                let k = j + 1
+                while k < n && (bytes[k] == ' ' || bytes[k] == '\n' || bytes[k] == '\t' || bytes[k] == '\r') { k += 1 }
+                let at = line
+                for m in i..std.num.min(k, n) {
+                    if bytes[m] == '\n' { at += 1 }
+                }
+                if k < n && (bytes[k] == '`' || bytes[k] == '\'' || bytes[k] == '"') {
+                    let end = skip_js(bytes.view_of(), k)
+                    let after = end
+                    while after < n && (bytes[after] == ' ' || bytes[after] == '\n') { after += 1 }
+                    if after < n && bytes[after] == '+' {
+                        unknown(mut s, at, "concatenated SQL, not interpreted", text_of(src, k, end))
+                    } else if end > k + 1 {
+                        let sql = unqualified(text_of(src, k + 1, end - 1).replace("\\n", "\n").replace("\\'", "'").replace("\\`", "`"))
+                        for stmt in statements(sql, at) { apply(mut s, sql, stmt.toks.view_of()) }
+                    }
+                } else {
+                    unknown(mut s, at, "query is not a literal, not interpreted", text_of(src, k, src.find_from("\n", k) catch { _ => n }))
+                }
+            } else if runner && j < n && bytes[j] == '(' && method != "query" {
+                unknown(mut s, line, "query builder call, not interpreted", method)
+            }
+        }
+        for k in i..std.num.min(std.num.max(skip, i + 1), n) {
+            if bytes[k] == '\n' { line += 1 }
+        }
+        i = std.num.max(skip, i + 1)
+    }
+}
+
+priv struct Mig {
+    path: str,
+    dir: str,
+    name: str,
+    number: u64,
+}
+
+priv fn migration_of(path: str) -> Option<Mig> {
+    let parts = path.split("/")
+    if parts.len() < 2 || is_test(path) { return .None }
+    let at = std.u64.MAX
+    for i in 0..parts.len() - 1 {
+        if parts[i] == "migrations" || parts[i] == "migration" { at = i }
+    }
+    if at == std.u64.MAX { return .None }
+    let name: str = parts[parts.len() - 1].clone()
+    let sql = name.ends_with(".sql") && !name.ends_with(".down.sql")
+    if !sql && !name.ends_with(".ts") && !name.ends_with(".js") { return .None }
+    for i in at + 1..parts.len() - 1 {
+        if parts[i] == "down" || parts[i] == "meta" { return .None }
+    }
+    let digits = name.starts_with("V")
+    let k: u64 = if digits { 1 } else { 0 }
+    let number: u64 = 0
+    while k < name.len() && name.byte(k) >= '0' && name.byte(k) <= '9' && number < 1000000000000000000 {
+        number = number * 10 + (name.byte(k) - '0').to_u64()
+        k += 1
+    }
+    let dir = std.text.join(parts.slice(0, at + 1), "/")
+    .Some(Mig { path: path.clone(), dir, name, number })
+}
+
+priv fn migration_files(top: str, path: str) -> Vec<Mig> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let out: Vec<Mig> = []
+    for p in git(top, ["ls-files", "-z", "-c", "-o", "--exclude-standard"])?.split("\0") {
+        if !p.contains(path) { continue }
+        if migration_of(p) is .Some(m) { out.push(m) }
+    }
+    // Atlas applies files in atlas.sum order, which is not their numeric order (00305 runs before 0142).
+    let order = Map.new<str, u64>()
+    let seen = Set.new<str>()
+    for m in out {
+        if !seen.insert(m.dir.clone()) { continue }
+        let sum = try { std.sys.Fs.read_text("$top/${m.dir}/atlas.sum")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed => "",
+        }
+        let n: u64 = 0
+        for line in sum.lines() {
+            order.insert("${m.dir}/${line.split(" ")[0]}", n)
+            n += 1
+        }
+    }
+    for i in 0..out.len() {
+        if order.lookup(out[i].path.clone()) is .Some(n) { out[i].number = n }
+    }
+    out.sort_by { a, b =>
+        if a.dir != b.dir { a.dir.cmp(b.dir) } else if a.number != b.number { a.number.cmp(b.number) } else { a.path.cmp(b.path) }
+    }
+    out
+}
+
+/// Reads one file into `s`; false when it is a script with no queries (an index file, a helper).
+priv fn read_migration(mut s: Schema, top: str, m: Mig, shown: str) -> bool needs { std.sys.Fs } {
+    let src = try { std.sys.Fs.read_text("$top/${m.path}")? } catch {
+        std.sys.IoError { .. } => {
+            s.unread.push(Note { at: shown.clone(), text: "cannot read" })
+            return false
+        },
+        std.Malformed => {
+            s.unread.push(Note { at: shown.clone(), text: "not UTF-8" })
+            return false
+        },
+    }
+    s.file = m.name.clone()
+    s.here = shown.clone()
+    s.born = []
+    s.touched = []
+    s.risks = []
+    s.conditional = false
+    if m.name.ends_with(".sql") {
+        for stmt in statements(src, 1) { apply(mut s, src, stmt.toks.view_of()) }
+        return true
+    }
+    if !src.contains(".query(") && !src.contains("MigrationInterface") {
+        if !src.contains("migration") && !src.contains("Migration") { return false }
+        s.unread.push(Note { at: shown.clone(), text: "script migration without SQL queries, not interpreted" })
+        return false
+    }
+    typeorm(mut s, src)
+    true
+}
+
+/// `codemap migrations [PATH]`: each file in order, the tables it touches and what is risky in it.
+pub fn migrations(top: str, prefix: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dir = ""
+    let s = schema_new()
+    for m in migration_files(top, path)? {
+        if m.dir != dir {
+            dir = m.dir.clone()
+            s = schema_new()
+            out.push_str("== ${relative(prefix, dir)}\n")
+        }
+        let seen = s.unknown.len()
+        let unread = s.unread.len()
+        if !read_migration(mut s, top, m, relative(prefix, m.path)) {
+            for k in unread..s.unread.len() { out.push_str("${m.name}: ${s.unread[k].text}\n") }
+            continue
+        }
+        let more = if s.touched.len() > 12 { " +${s.touched.len() - 12}" } else { "" }
+        let tables = if s.touched.len() == 0 { "-" } else { std.text.join(s.touched.slice(0, std.num.min(s.touched.len(), 12)), " ") }
+        out.push_str("${m.name}: $tables$more\n")
+        for r in s.risks { out.push_str(" ! $r\n") }
+        for k in seen..s.unknown.len() { out.push_str(" ? line ${s.unknown[k].at.split(":")[1]} ${s.unknown[k].text}\n") }
+    }
+}
+
+/// Live tables per migrations directory, for `overview`; `n` is the count.
+pub struct TableCount {
+    pub name: str,
+    pub n: u64,
+}
+
+pub fn table_counts(top: str, path: str) -> Vec<TableCount> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let files: Vec<Mig> = []
+    for m in migration_files(top, "")? {
+        if m.path.starts_with(path) { files.push(m.clone()) }
+    }
+    let out: Vec<TableCount> = []
+    let i: u64 = 0
+    while i < files.len() {
+        let dir = files[i].dir.clone()
+        let s = schema_new()
+        while i < files.len() && files[i].dir == dir {
+            let _ = read_migration(mut s, top, files[i], "")
+            i += 1
+        }
+        let n: u64 = 0
+        for key in s.tables.keys_view() {
+            let t = s.tables.lookup(key) ?? table_new()
+            if t.created && !t.dropped { n += 1 }
+        }
+        if n > 0 { out.push(TableCount { name: dir, n }) }
+    }
+    out
+}
+
+priv struct CodeTable {
+    file: str,
+    line: u64,
+    // the variable or class it is bound to
+    symbol: str,
+}
+
+/// Where code declares the table: drizzle `pgTable("name"`, `.table("name"`, TypeORM `@Entity("name"`.
+priv fn code_tables(top: str, name: str) -> Vec<CodeTable> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let parts = name.split(".")
+    let bare: str = parts[parts.len() - 1].clone()
+    let found = try { git(top, ["grep", "-z", "-n", "-I", "--untracked", "-F", "-e", "\"$bare\"", "-e", "'$bare'", "--", "*.ts", "*.tsx"])? } catch {
+        std.sys.Nonzero { .. } => "",
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path: path.clone(), kind: kind.clone() } },
+    }
+    let out: Vec<CodeTable> = []
+    let file = ""
+    let lines: Vec<str> = []
+    for row in found.lines() {
+        let f = row.split("\0")
+        if f.len() < 3 || is_test(f[0]) || migration_of(f[0]).is_some() { continue }
+        if f[0] != file {
+            file = f[0].clone()
+            lines = (try { std.sys.Fs.read_text("$top/$file")? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed => "",
+            }).lines()
+        }
+        let at = std.num.parse_u64(f[1]) catch { _ => 0 }
+        if at == 0 || at > lines.len() { continue }
+        for back in 0..3 {
+            if back >= at { break }
+            let line: str = lines[at - 1 - back].clone()
+            let entity = line.contains("@Entity(")
+            if !entity && !line.contains("Table(") && !line.contains(".table(") { continue }
+            let symbol = ""
+            if entity {
+                for k in at - 1..std.num.min(at + 6, lines.len()) {
+                    let w = lines[k].split("class ")
+                    if w.len() > 1 {
+                        symbol = w[1].split(" ")[0].replace("{", "").clone()
+                        break
+                    }
+                }
+            } else {
+                // `export const tenants = pgTable(`
+                let w = line.split(" = ")
+                if w.len() > 1 {
+                    let words = w[0].trim().split(" ")
+                    symbol = words[words.len() - 1].split(":")[0].clone()
+                }
+            }
+            out.push(CodeTable { file: file.clone(), line: at - back, symbol })
+            break
+        }
+    }
+    out
+}
+
+/// Lines of code using the table: its declared symbol, or its name in SQL or a string.
+priv fn references(top: str, prefix: str, name: str, decl: [CodeTable], mut out: std.bytes.Bytes) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let parts = name.split(".")
+    let bare: str = parts[parts.len() - 1].clone()
+    let pattern = "(from|join|into|update|table|FROM|JOIN|INTO|UPDATE|TABLE)[[:space:]]+(\"?[a-z_]+\"?\\.)?\"?$bare([^a-zA-Z0-9_]|$$)"
+    let symbols = Set.new<str>()
+    for d in decl {
+        if !d.symbol.is_empty() { let _ = symbols.insert(d.symbol.clone()) }
+    }
+    if symbols.len() == 0 { pattern.push("|['\"`]$bare['\"`]") }
+    for sym in symbols.items_view() { pattern.push("|(^|[^a-zA-Z0-9_.'\"/-])$sym([^a-zA-Z0-9_:'\"/-]|$$)") }
+    let found = try { git(top, ["grep", "-z", "-n", "-I", "--untracked", "-E", "-e", pattern])? } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stderr.trim().is_empty() { fail std.sys.Nonzero { output: output.clone() } }
+            ""
+        },
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path: path.clone(), kind: kind.clone() } },
+    }
+    let by = Map.new<str, Vec<str>>()
+    let tests: Vec<str> = []
+    for row in found.lines() {
+        let f = row.split("\0")
+        if f.len() < 3 || language_of(f[0]).is_empty() || migration_of(f[0]).is_some() { continue }
+        if is_test(f[0]) {
+            tests.push(relative(prefix, f[0]))
+            continue
+        }
+        let at = by.lookup(f[0]) ?? []
+        at.push(f[1].clone())
+        by.insert(f[0].clone(), at)
+    }
+    out.push_str("code:\n")
+    let shown: u64 = 0
+    for file in by.keys_view() {
+        if shown == 30 {
+            out.push_str(" ... +${by.len() - 30} files\n")
+            break
+        }
+        shown += 1
+        let at = by.lookup(file) ?? []
+        let more = if at.len() > 8 { " +${at.len() - 8}" } else { "" }
+        out.push_str(" ${relative(prefix, file)}:${std.text.join(at.slice(0, std.num.min(at.len(), 8)), ",")}$more\n")
+    }
+    if by.len() == 0 { out.push_str(" none found\n") }
+    if tests.len() > 0 { out.push_str(" tests (${tests.len()}): ${tally(tests.view_of())}\n") }
+}
+
+priv fn column_row(c: Col) -> str {
+    let row = " ${c.name} ${c.type_name}"
+    if c.not_null { row.push(" NOT NULL") }
+    if !c.default.is_empty() {
+        // a default of a secret-named column is a value like any other
+        let hidden = c.default.starts_with("'") && redacted("x.ts", ["${c.name} = \"${c.default}\""])[0].contains("[redacted]")
+        row.push(" DEFAULT ${if hidden { "[redacted]" } else { c.default.clone() }}")
+    }
+    if !c.extra.is_empty() { row.push(" ${c.extra}") }
+    row.push("\n")
+    row
+}
+
+priv fn about(schema: str, want: str) -> bool { schema == want || schema.ends_with(".$want") }
+
+/// `codemap table NAME [PATH]`. False when neither migrations nor code know the name.
+pub fn table(top: str, prefix: str, name: str, path: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let files = migration_files(top, path)?
+    let want = lower(name)
+    let found = false
+    let i: u64 = 0
+    while i < files.len() {
+        let dir = files[i].dir.clone()
+        let s = schema_new()
+        while i < files.len() && files[i].dir == dir {
+            let _ = read_migration(mut s, top, files[i], relative(prefix, files[i].path))
+            i += 1
+        }
+        let other: u64 = 0
+        let mine: Vec<str> = []
+        for n in s.unknown {
+            if mentions(lower(n.text.replace(".", " ").replace("'", " ")), want) { mine.push(" ${n.at} ${n.text}\n") } else { other += 1 }
+        }
+        for key in s.tables.keys_view() {
+            if !about(key, want) { continue }
+            let t = s.tables.lookup(key) ?? table_new()
+            found = true
+            let state = if t.dropped { " DROPPED" } else if !t.created { " (no CREATE TABLE read; only later changes are known)" } else { "" }
+            out.push_str("== table $key  (${relative(prefix, dir)})$state\n")
+            if t.cols.len() > 0 { out.push_str("columns:\n") }
+            for c in t.cols { out.push_str(column_row(c)) }
+            for kind in ["constraint", "unique index", "index", "policy", "trigger"] {
+                for item in t.items {
+                    if item.kind != kind { continue }
+                    out.push_str("$kind ${item.name}${if item.text.is_empty() { "" } else { " " }}${item.text}\n")
+                }
+            }
+            if !t.rls.is_empty() { out.push_str("row level security: ${t.rls}\n") }
+            out.push_str("migrations:\n")
+            // one row per file, its changes in order
+            let file = ""
+            let row = ""
+            for h in t.history {
+                let cut = h.find(": ") catch { _ => continue }
+                let at = text_of(h, 0, cut)
+                let what = text_of(h, cut + 2, h.len())
+                if at == file {
+                    row.push("; $what")
+                } else {
+                    if !row.is_empty() { out.push_str("$row\n") }
+                    file = at.clone()
+                    row = " $at: $what"
+                }
+            }
+            if !row.is_empty() { out.push_str("$row\n") }
+            if mine.len() > 0 { out.push_str("not interpreted, mentions $want:\n") }
+            for m in mine { out.push_str(m) }
+            if other > 0 { out.push_str("$other other statements here were not interpreted; `codemap migrations` lists them with `?`\n") }
+            for u in s.unread { out.push_str("not read: ${u.at} ${u.text}\n") }
+        }
+    }
+    let decl = code_tables(top, name)?
+    for d in decl { out.push_str("declared: ${relative(prefix, d.file)}:${d.line} ${d.symbol}\n") }
+    if !found && decl.len() == 0 { return false }
+    if !found { out.push_str("no migration read here mentions $name; columns are not folded\n") }
+    references(top, prefix, name, decl.view_of(), mut out)?
+    true
+}

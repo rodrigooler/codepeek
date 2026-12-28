@@ -1,0 +1,549 @@
+namespace codemap
+
+// HTTP routes. A token pass records per file the routes (`H`), where a router is mounted (`U`) and a
+// router's own prefix (`P`); `routes` joins them across files. Routers are keyed by (file, enclosing
+// top-level definition, variable).
+
+priv const NONE: u64 = 18446744073709551615
+
+priv fn literal(t: str) -> Option<str> {
+    if t.len() < 2 || t.contains("\n") || t.contains("\t") { return .None }
+    for q in ["\"", "'", "`"] {
+        if t.starts_with(q) && t.ends_with(q) { return .Some(t[1..t.len() - 1].clone()) }
+    }
+    .None
+}
+
+priv fn verb(w: str) -> str {
+    if w == "get" { "GET" } else if w == "post" { "POST" } else if w == "put" { "PUT" } else if w == "delete" || w == "del" { "DELETE" } else if w == "patch" { "PATCH" } else if w == "head" { "HEAD" } else if w == "options" { "OPTIONS" } else if w == "all" { "ALL" } else if w == "any" { "ANY" } else if w == "ws" { "WS" } else { "" }
+}
+
+/// For every bracket, the index of its partner.
+priv fn mates(toks: [Tok]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open: Vec<u64> = []
+    for i in 0..toks.len() {
+        out.push(NONE)
+        let t = toks[i].text.clone()
+        if t == "(" || t == "[" || t == "{" {
+            open.push(i)
+        } else if (t == ")" || t == "]" || t == "}") && open.len() > 0 {
+            let o = open.pop() catch { _ => 0 }
+            out[o] = i
+            out[i] = o
+        }
+    }
+    out
+}
+
+/// The router a `.method` at `dot` is called on: the receiver's name, or for `new X()`, `Router::new()`
+/// and factory chains the variable they are assigned to ("" when they are not).
+priv fn var_of(toks: [Tok], mate: [u64], dot: u64) -> str {
+    let j = dot
+    loop {
+        if j == 0 { return "" }
+        let k = j - 1
+        let t = toks[k].text.clone()
+        if (t == ")" || t == "]" || t == "}") && mate[k] != NONE {
+            j = mate[k]
+            // `new Hono<Env>()`
+            if j > 0 && toks[j - 1].text == ">" {
+                j -= 1
+                while j > 0 && toks[j].text != "<" { j -= 1 }
+            }
+        } else if toks[k].word {
+            j = k
+            if j > 0 && toks[j - 1].text == "." {
+                j -= 1
+            } else if j > 1 && toks[j - 1].text == ":" && toks[j - 2].text == ":" {
+                j -= 2
+            } else {
+                break
+            }
+        } else {
+            return ""
+        }
+    }
+    if j >= dot { return "" }
+    let head = toks[j].text.clone()
+    let new = j > 0 && toks[j - 1].text == "new"
+    let start = if new { j - 1 } else { j }
+    let built = new || head == "Router" || j + 1 < toks.len() && toks[j + 1].text == "("
+    if !built { return head }
+    if start == 0 || toks[start - 1].text != "=" { return "" }
+    let back = start - 1
+    let steps: u64 = 0
+    while back > 0 && steps < 40 {
+        let w = toks[back - 1].text.clone()
+        if w == "const" || w == "let" || w == "var" || w == "mut" { return toks[back].text.clone() }
+        back -= 1
+        steps += 1
+    }
+    if start > 1 { toks[start - 2].text.clone() } else { "" }
+}
+
+/// First token of each argument of the call opened at `open`.
+priv fn args_of(toks: [Tok], mate: [u64], open: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let close = mate[open]
+    if close == NONE || close == open + 1 { return out }
+    out.push(open + 1)
+    let i = open + 1
+    while i < close {
+        let t = toks[i].text.clone()
+        if (t == "(" || t == "[" || t == "{") && mate[i] != NONE { i = mate[i] } else if t == "," && i + 1 < close { out.push(i + 1) }
+        i += 1
+    }
+    out
+}
+
+/// `a`, `a.b`, `a::b(..)` starting at `i`: (name, qualifier). Empty name for anything else.
+priv fn callee(toks: [Tok], i: u64) -> (str, str) {
+    if i >= toks.len() || !toks[i].word { return ("", "") }
+    let j = i
+    let name = toks[i].text.clone()
+    let q = ""
+    if name == "async" || name == "function" { return ("", "") }
+    loop {
+        let step: u64 = if j + 2 < toks.len() && toks[j + 1].text == "." && toks[j + 2].word { 2 } else if j + 3 < toks.len() && toks[j + 1].text == ":" && toks[j + 2].text == ":" && toks[j + 3].word { 3 } else { break }
+        j += step
+        q = name
+        name = toks[j].text.clone()
+    }
+    let next = if j + 1 < toks.len() { toks[j + 1].text.clone() } else { "" }
+    if next == "=>" { return ("", "") }
+    (name, q)
+}
+
+/// What handles the route: the name of the argument, or `<inline>`.
+priv fn handler_of(toks: [Tok], mate: [u64], args: [u64]) -> str {
+    let k = args.len() - 1
+    // an options object follows the handler (Elysia)
+    if toks[args[k]].text == "{" && k > 1 { k -= 1 }
+    let i = args[k]
+    if !toks[i].word { return "<inline>" }
+    let (name, q) = callee(toks, i)
+    if name.is_empty() { return "<inline>" }
+    if q.is_empty() { name } else { "$q.$name" }
+}
+
+/// `.get("/x", h)` needs a path and a handler; `map.get("key")` and most client calls have neither.
+priv fn path_arg(toks: [Tok], args: [u64]) -> Option<str> {
+    if args.len() == 0 { return .None }
+    let p = literal(toks[args[0]].text) ?? "?"
+    if p.is_empty() || p.starts_with("/") || p == "*" { .Some(p) } else { .None }
+}
+
+priv fn rec(mut out: Vec<Rec>, tag: str, line: u64, name: str, info: str) {
+    out.push(Rec { tag: tag.clone(), line, end: line, name: name.clone(), info: info.clone(), of: "" })
+}
+
+/// A route, whose registration (handler included) runs to line `end`.
+priv fn route(mut out: Vec<Rec>, line: u64, end: u64, path: str, info: str) {
+    out.push(Rec { tag: "H", line, end, name: path.clone(), info: info.clone(), of: "" })
+}
+
+priv fn dash(s: str) -> str { if s.is_empty() { "-" } else { s.clone() } }
+
+/// The router's enclosing definition: "" when that definition is the router itself
+/// (`const app = new Hono()...`), so that later `app.get` statements share its key.
+priv fn owner(defs: [Rec], line: u64, rust: bool, var: str) -> str {
+    let top = top_of(defs, line, rust)
+    if !rust && top == var { "" } else { top }
+}
+
+/// The outermost definition around `line` (Rust: the innermost function), "" at top level.
+priv fn top_of(defs: [Rec], line: u64, rust: bool) -> str {
+    let best = ""
+    let size: u64 = if rust { std.u64.MAX } else { 0 }
+    for r in defs {
+        if r.tag != "D" || r.line > line || r.end < line { continue }
+        let n = r.end - r.line + 1
+        if rust && r.info == "function" && n < size || !rust && n > size {
+            size = n
+            best = r.name.clone()
+        }
+    }
+    best
+}
+
+priv struct Group {
+    until: u64,
+    prefix: str,
+    var: str,
+}
+
+/// Adds the `H`, `U` and `P` records of one TS, JS or Rust file; `out` already holds its definitions.
+pub fn route_records(src: [u8], lang: str, mut out: Vec<Rec>) fails { std.Malformed } {
+    let rust = lang == "rust"
+    let lexed = lex(src, lang)?
+    let toks = lexed.toks.view_of()
+    let n = toks.len()
+    let server = rust && (toks.any { t => t.text == "axum" || t.text == "Router" })
+    let nest = false
+    let ts_server = false
+    if !rust {
+        for i in 0..n {
+            if toks[i].text != "from" && !(toks[i].text == "(" && i > 0 && toks[i - 1].text == "require") { continue }
+            let spec = if i + 1 < n { literal(toks[i + 1].text) ?? "" } else { "" }
+            if spec.starts_with("hono") || spec.starts_with("@hono/") || spec == "elysia" || spec == "express" { ts_server = true }
+            if spec == "@nestjs/common" { nest = true }
+        }
+    }
+    let defs: Vec<Rec> = []
+    for r in out {
+        if r.tag == "D" { defs.push(r.clone()) }
+    }
+    let mate = mates(toks)
+    let groups: Vec<Group> = []
+    let controllers: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i].text.clone()
+        let line = toks[i].line
+        while groups.len() > 0 && i > groups[groups.len() - 1].until { let _ = groups.pop() catch { _ => break } }
+        // `{ method: 'get', path: '/x', handlers: [..] }` route tables (Express)
+        if t == "{" && !rust && mate[i] != NONE {
+            let method = ""
+            let path = ""
+            let handled = false
+            let handler = "<inline>"
+            let at = line
+            let k = i + 1
+            while k < mate[i] {
+                let key = toks[k].text.clone()
+                if key == "handlers" || key == "handler" {
+                    handled = true
+                    if k + 2 < mate[i] && toks[k + 1].text == ":" {
+                        let v = k + 2
+                        let a: Vec<u64> = if toks[v].text == "[" { args_of(toks, mate.view_of(), v) } else { [v] }
+                        if a.len() > 0 { handler = handler_of(toks, mate.view_of(), a.view_of()) }
+                    }
+                }
+                if k + 2 < n && toks[k + 1].text == ":" {
+                    let v = literal(toks[k + 2].text) ?? ""
+                    if key == "method" {
+                        method = verb(lower(v))
+                        at = toks[k].line
+                    }
+                    if key == "path" && v.starts_with("/") { path = v }
+                }
+                if (key == "{" || key == "(" || key == "[") && mate[k] != NONE { k = mate[k] }
+                k += 1
+            }
+            if handled && !method.is_empty() && !path.is_empty() {
+                let top = top_of(defs.view_of(), line, false)
+                route(mut out, at, toks[mate[i]].line, path, "$method $handler ${dash(top)} -")
+            }
+        }
+        // NestJS decorators
+        if nest && t == "@" && i + 2 < n && toks[i + 2].text == "(" && mate[i + 2] != NONE {
+            let what = toks[i + 1].text.clone()
+            let inside: Vec<str> = []
+            for k in i + 3..mate[i + 2] {
+                if literal(toks[k].text) is .Some(s) {
+                    // of `@Controller({ path, version })` only the path
+                    if toks[k - 1].text != ":" || toks[k - 2].text == "path" { inside.push(s) }
+                }
+            }
+            if what == "Controller" {
+                if inside.len() == 0 { inside.push("") }
+                controllers = inside
+            } else if what == "Get" || what == "Post" || what == "Put" || what == "Delete" || what == "Patch" || what == "All" || what == "Head" || what == "Options" {
+                let j = mate[i + 2] + 1
+                while j < n {
+                    if toks[j].text == "@" && j + 2 < n && toks[j + 2].text == "(" && mate[j + 2] != NONE {
+                        j = mate[j + 2] + 1
+                    } else if toks[j].word && j + 1 < n && (toks[j + 1].text == "(" || toks[j + 1].text == "<") {
+                        break
+                    } else {
+                        j += 1
+                    }
+                }
+                let handler = if j < n { toks[j].text.clone() } else { "<inline>" }
+                let sub = if inside.len() > 0 { inside[0].clone() } else { "" }
+                let end = line
+                let from: u64 = std.u64.MAX
+                for d in defs {
+                    if d.name == handler && d.line >= line && d.line < from {
+                        from = d.line
+                        end = d.end
+                    }
+                }
+                for c in controllers {
+                    let path = join(c, sub)
+                    route(mut out, line, end, path, "${verb(lower(what))} $handler - -")
+                }
+            }
+        }
+        // Elysia: `new Elysia({ prefix: "/x" })`
+        if ts_server && t == "Elysia" && i > 0 && toks[i - 1].text == "new" && i + 2 < n && toks[i + 1].text == "(" && toks[i + 2].text == "{" && mate[i + 2] != NONE {
+            for k in i + 3..mate[i + 2] {
+                if toks[k].text == "prefix" && k + 2 < n {
+                    if literal(toks[k + 2].text) is .Some(p) {
+                        // the chain continues after `new Elysia(..)`, so ask from that `.`
+                        let after = mate[i + 1] + 1
+                        let var = var_of(toks, mate.view_of(), after)
+                        rec(mut out, "P", line, p, "${dash(owner(defs.view_of(), line, false, var))} ${dash(var)}")
+                    }
+                    break
+                }
+            }
+        }
+        // `registerLimitRoutes(router, deps)`: the callee's routes hang off the router passed in
+        if ts_server && toks[i].word && i + 3 < n && toks[i + 1].text == "(" && toks[i + 2].word && (toks[i + 3].text == ")" || toks[i + 3].text == ",") && (i == 0 || toks[i - 1].text != "." && toks[i - 1].text != "function") {
+            let arg = toks[i + 2].text.clone()
+            if t.starts_with("register") || t.starts_with("mount") || arg == "app" || arg == "router" || arg == "api" {
+                rec(mut out, "U", line, "", "$t - ${dash(owner(defs.view_of(), line, false, arg))} $arg")
+            }
+        }
+        if t != "." || i + 2 >= n || toks[i + 2].text != "(" || !(ts_server || server) {
+            i += 1
+            continue
+        }
+        let word = toks[i + 1].text.clone()
+        let open = i + 2
+        let args = args_of(toks, mate.view_of(), open)
+        let var = if groups.len() > 0 { groups[groups.len() - 1].var.clone() } else { var_of(toks, mate.view_of(), i) }
+        let top = owner(defs.view_of(), line, rust, var)
+        let inner = ""
+        for g in groups { inner = join(inner, g.prefix) }
+        let at = toks[i + 1].line
+        let path = path_arg(toks, args.view_of())
+        let close = if mate[open] == NONE { at } else { toks[mate[open]].line }
+        if word == "basePath" {
+            if path is .Some(p) { rec(mut out, "P", at, p, "${dash(top)} ${dash(var)}") }
+        } else if rust && word == "route" && args.len() == 2 {
+            if path is .Some(p) {
+                let found = false
+                let k = args[1]
+                while k < mate[open] {
+                    if toks[k].text == "(" && k > 0 && !verb(toks[k - 1].text).is_empty() {
+                        let a = args_of(toks, mate.view_of(), k)
+                        let h = if a.len() > 0 { handler_of(toks, mate.view_of(), a.view_of()) } else { "<inline>" }
+                        route(mut out, toks[k - 1].line, close, p, "${verb(toks[k - 1].text)} $h ${dash(top)} ${dash(var)}")
+                        found = true
+                    }
+                    // handler arguments are not method routers
+                    if toks[k].text == "(" && mate[k] != NONE { k = mate[k] }
+                    k += 1
+                }
+                if !found { route(mut out, at, close, p, "ANY <inline> ${dash(top)} ${dash(var)}") }
+            }
+        } else if !rust && !verb(word).is_empty() && args.len() > 1 && toks[args[1]].text != "{" {
+            if path is .Some(p) { route(mut out, at, close, join(inner, p), "${verb(word)} ${handler_of(toks, mate.view_of(), args.view_of())} ${dash(top)} ${dash(var)}") }
+        } else if !rust && word == "group" && args.len() > 1 {
+            if path is .Some(p) { groups.push(Group { until: mate[open], prefix: p, var: var.clone() }) }
+        } else if word == "route" || word == "nest" || word == "nest_service" || word == "use" || word == "merge" || word == "mount" {
+            let prefix = path ?? ""
+            let first: u64 = if path.is_some() { 1 } else { 0 }
+            for k in first..args.len() {
+                let (child, q) = callee(toks, args[k])
+                if !child.is_empty() { rec(mut out, "U", at, join(inner, prefix), "$child ${dash(q)} ${dash(top)} ${dash(var)}") }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn lower(s: str) -> str {
+    let out = ""
+    let first: u32 = 'A'
+    let last: u32 = 'Z'
+    for c in s.chars() {
+        out.push_char(std.text.Char(if c >= first && c <= last { c + 32 } else { c }))
+    }
+    out
+}
+
+pub fn join(prefix: str, path: str) -> str {
+    if prefix.is_empty() || prefix == "*" { return path.clone() }
+    let head: str = if prefix.ends_with("/") { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
+    if !head.is_empty() && !head.starts_with("/") { head = "/$head" }
+    if path.is_empty() || path == "/" { return if head.is_empty() { "/" } else { head } }
+    if path.starts_with("/") { "$head$path" } else { "$head/$path" }
+}
+
+priv struct Mount {
+    prefix: str,
+    file: u64,
+    top: str,
+    var: str,
+    // the mounted routers: a file, and a definition or variable name in it ("*" for all)
+    to_file: u64,
+    to: str,
+    local: bool,
+}
+
+priv fn undash(s: str) -> str { if s == "-" { "" } else { s.clone() } }
+
+priv fn has_router(f: File, name: str) -> bool {
+    f.recs.view_of().any { r => r.tag == "D" && r.name == name || (r.tag == "H" || r.tag == "P" || r.tag == "U") && r.info.ends_with(" $name") }
+}
+
+priv fn shared_dirs(a: str, b: str) -> u64 {
+    let x = a.split("/")
+    let y = b.split("/")
+    let n: u64 = 0
+    while n < x.len() && n < y.len() && x[n] == y[n] { n += 1 }
+    n
+}
+
+/// The Rust file `q::name()` or `name()` means, seen from `from`.
+priv fn rust_target(repo: Repo, from: u64, q: str, name: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    let ties: u64 = 0
+    for i in 0..repo.files.len() {
+        let path = repo.files[i].path.clone()
+        if !path.ends_with(".rs") || !defines(repo.files[i], name) { continue }
+        if !q.is_empty() && q != "self" && !(path == "$q.rs" || path.ends_with("/$q.rs") || path.ends_with("/$q/mod.rs")) { continue }
+        let s = shared_dirs(path, repo.files[from].path) + 1
+        if s > score {
+            score = s
+            best = .Some(i)
+            ties = 1
+        } else if s == score {
+            ties += 1
+        }
+    }
+    // unqualified and ambiguous: better no prefix than a wrong one
+    if q.is_empty() && ties > 1 { .None } else { best }
+}
+
+priv fn mounts_of(repo: Repo) -> Vec<Mount> {
+    let out: Vec<Mount> = []
+    for i in 0..repo.files.len() {
+        if is_test(repo.files[i].path) { continue }
+        for r in repo.files[i].recs {
+            if r.tag != "U" { continue }
+            let p = r.info.split(" ")
+            if p.len() != 4 { continue }
+            let child = p[0].clone()
+            let q = undash(p[1])
+            let top = undash(p[2])
+            let var = undash(p[3])
+            let m = Mount { prefix: r.name.clone(), file: i, top: top.clone(), var: var.clone(), to_file: i, to: child.clone(), local: false }
+            let here = "${dash(top)} $child"
+            if repo.files[i].path.ends_with(".rs") {
+                if q.is_empty() && defines(repo.files[i], child) {
+                } else if !q.is_empty() || !has_router(repo.files[i], child) {
+                    if rust_target(repo, i, q, child) is .Some(j) { m.to_file = j } else { continue }
+                } else {
+                    m.local = true
+                }
+            } else if !top.is_empty() && child != var && (repo.files[i].recs.view_of().any { x => (x.tag == "H" || x.tag == "P" || x.tag == "U") && x.info.ends_with(here) }) {
+                m.local = true
+            } else if !has_router(repo.files[i], child) {
+                if imported(repo, i, child) is .Some(t) {
+                    m.to_file = t.file
+                    m.to = t.name.clone()
+                } else {
+                    continue
+                }
+            }
+            out.push(m)
+        }
+    }
+    out
+}
+
+/// Every prefix under which the router (`file`, `top`, `var`) is reachable.
+priv fn prefixes(repo: Repo, mounts: [Mount], file: u64, top: str, var: str, depth: u64) -> Vec<str> {
+    let own = ""
+    let key = "${dash(top)} ${dash(var)}"
+    for r in repo.files[file].recs {
+        if r.tag == "P" && r.info == key { own = join(own, r.name) }
+    }
+    let out: Vec<str> = []
+    if depth < 6 {
+        for m in mounts {
+            if m.to_file != file || (m.file == file && m.top == top && m.var == var) { continue }
+            let hit = if m.local { top == m.top && var == m.to } else { m.to == "*" || top == m.to || top.is_empty() && var == m.to }
+            if !hit { continue }
+            for above in prefixes(repo, mounts, m.file, m.top, m.var, depth + 1) {
+                let whole = join(join(above, m.prefix), own)
+                if !out.contains(whole.clone()) { out.push(whole) }
+            }
+        }
+    }
+    if out.len() == 0 { out.push(own) }
+    out
+}
+
+pub fn is_test(path: str) -> bool {
+    path.contains(".test.") || path.contains(".spec.") || path.contains(".e2e") || path.ends_with("/tests.rs") || path.ends_with("_tests.rs") || path.ends_with("_test.go") || path.ends_with("_test.py") || path.ends_with("Test.java") || (path.ends_with(".py") && (path.starts_with("test_") || path.contains("/test_"))) || path.contains("__tests__/") || path.contains("/tests/") || path.contains("/test/") || path.starts_with("tests/") || path.starts_with("test/")
+}
+
+/// Next.js app router: the URL of `app/**/route.ts`.
+pub fn next_path(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let last: str = parts[parts.len() - 1].clone()
+    if !(last == "route.ts" || last == "route.js" || last == "route.tsx") { return .None }
+    let out = ""
+    let inside = false
+    for i in 0..parts.len() - 1 {
+        let p: str = parts[i].clone()
+        if inside {
+            if !p.starts_with("(") && !p.starts_with("@") {
+                out.push("/")
+                out.push(p)
+            }
+        } else if p == "app" {
+            inside = true
+        }
+    }
+    if !inside { return .None }
+    .Some(if out.is_empty() { "/" } else { out })
+}
+
+pub struct Route {
+    // "METHOD /path"
+    pub key: str,
+    pub file: u64,
+    pub line: u64,
+    pub end: u64,
+    pub handler: str,
+}
+
+pub fn route_list(repo: Repo) -> Vec<Route> {
+    let mounts = mounts_of(repo)
+    let rows: Vec<Route> = []
+    let seen = Set.new<str>()
+    for i in 0..repo.files.len() {
+        let f = repo.files[i].path.clone()
+        if is_test(f) { continue }
+        let next = next_path(f)
+        for r in repo.files[i].recs {
+            if next is .Some(url) {
+                if r.tag == "D" && (r.name == "GET" || r.name == "POST" || r.name == "PUT" || r.name == "PATCH" || r.name == "DELETE" || r.name == "HEAD" || r.name == "OPTIONS") {
+                    if seen.insert("${r.name} $url $i:${r.line}") { rows.push(Route { key: "${r.name} $url", file: i, line: r.line, end: r.end, handler: r.name.clone() }) }
+                }
+            }
+            if r.tag != "H" { continue }
+            let p = r.info.split(" ")
+            if p.len() != 4 { continue }
+            for prefix in prefixes(repo, mounts.view_of(), i, undash(p[2]), undash(p[3]), 0) {
+                let url = join(prefix, r.name)
+                let shown: str = if url.is_empty() { "/" } else { url }
+                if seen.insert("${p[0]} $shown $i:${r.line} ${p[1]}") { rows.push(Route { key: "${p[0]} $shown", file: i, line: r.line, end: r.end, handler: p[1].clone() }) }
+            }
+        }
+    }
+    rows
+}
+
+pub fn routes(repo: Repo, pattern: str, mut out: std.bytes.Bytes) {
+    let rows: Vec<str> = []
+    for r in route_list(repo) {
+        let row = "${r.key}  ${repo.files[r.file].shown}:${r.line}  ${r.handler}\n"
+        if row.contains(pattern) { rows.push(row) }
+    }
+    for k in 0..rows.len() {
+        if k == 600 {
+            out.push_str("... +${rows.len() - k} more; narrow with PATTERN\n")
+            break
+        }
+        out.push_str(rows[k])
+    }
+}

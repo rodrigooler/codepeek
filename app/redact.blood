@@ -1,0 +1,271 @@
+namespace codemap
+
+// Output goes into a model's context: secret-looking values are replaced before anything is printed.
+// Errs toward hiding; code files only lose string literals, config files also bare values.
+
+priv const HIDDEN: str = "[redacted]"
+
+priv struct Cut {
+    from: u64,
+    to: u64,
+}
+
+priv fn name_byte(b: u8) -> bool { word_byte(b) || b == '-' || b == '.' }
+
+priv fn quote(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+
+priv fn piece(s: str, from: u64, to: u64) -> str {
+    let out: str = s[from..to].clone()
+    out
+}
+
+priv fn secret_name(written: str) -> bool {
+    let low = lower(written)
+    let flat = low.replace("_", "").replace("-", "")
+    for no in ["tokens", "tokeniz", "tokenkind", "tokentype", "secretary", "tokenttl", "expir", "length", "file", "path"] {
+        if flat.contains(no) { return false }
+    }
+    for yes in ["password", "passwd", "pwd", "secret", "token", "credential", "dsn", "connectionstring", "connstr", "authorization", "apikey", "accesskey", "privatekey", "authkey", "passphrase"] {
+        if flat.contains(yes) { return true }
+    }
+    flat.ends_with("key") && flat != "key" && flat != "primarykey" && flat != "foreignkey" && flat != "publickey" && flat != "idempotencykey" && flat != "sortkey" && flat != "cachekey"
+}
+
+/// Values that are plainly not a secret: references, placeholders, literals of the language.
+priv fn harmless(v: str) -> bool {
+    if v.is_empty() || v == HIDDEN { return true }
+    let c = v.byte(0)
+    if c == '$' || c == '<' || c == '{' || c == '[' || c == '*' || c == '&' { return true }
+    let low = lower(v)
+    let words: Vec<str> = ["true", "false", "null", "none", "nil", "undefined", "example", "changeme", "xxx", "...", "string"]
+    words.contains(low.clone()) || low.starts_with("your-") || low.starts_with("your_")
+}
+
+priv fn skip_blank(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// The index of the closing quote of the string opening at `i`, or the end of the line.
+priv fn str_end(s: str, i: u64) -> u64 {
+    let q = s.byte(i)
+    let j = i + 1
+    // `''` inside a string is SQL's escaped quote
+    while j < s.len() && (s.byte(j) != q || j > i + 1 && j + 1 < s.len() && s.byte(j + 1) == q) {
+        j += if s.byte(j) == '\\' || s.byte(j) == q { 2 } else { 1 }
+    }
+    std.num.min(j, s.len())
+}
+
+priv fn hide_literal(s: str, i: u64, min: u64, mut cuts: Vec<Cut>) -> u64 {
+    let end = str_end(s, i)
+    if end >= i + 1 + min && !harmless(piece(s, i + 1, end)) { cuts.push(Cut { from: i + 1, to: end }) }
+    end + 1
+}
+
+priv fn bare_end(s: str, from: u64, stops: str) -> u64 {
+    let stop = std.bytes.of_str(stops)
+    let j = from
+    while j < s.len() && !quote(s.byte(j)) && !stop.contains(s.byte(j)) { j += 1 }
+    j
+}
+
+/// Code: string literals after `name =`. `kind`: "code", "yaml" (bare values run to the end) or "words".
+priv fn by_name(s: str, kind: str, mut cuts: Vec<Cut>) {
+    let i: u64 = 0
+    while i < s.len() {
+        if !name_byte(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < s.len() && name_byte(s.byte(i)) { i += 1 }
+        let name = piece(s, from, i)
+        if !secret_name(name) { continue }
+        let before: u8 = if from == 0 { ' ' } else { s.byte(from - 1) }
+        // connection strings and query strings carry bare values in any file
+        if i < s.len() && s.byte(i) == '=' && (before == ';' || before == '?' || before == '&' || quote(before) || before == ' ' && s.contains("host=")) {
+            let end = bare_end(s, i + 1, " ;&")
+            if !harmless(piece(s, i + 1, end)) { cuts.push(Cut { from: i + 1, to: end }) }
+        }
+        let j = i
+        if j < s.len() && quote(s.byte(j)) { j += 1 }
+        let gap = skip_blank(s, j)
+        let sep = gap < s.len() && (s.byte(gap) == '=' || s.byte(gap) == ':' || s.byte(gap) == ',' && kind != "code")
+        if kind == "code" {
+            let rest = piece(s, gap, s.len())
+            if sep || rest.contains("=") || rest.contains("??") || rest.contains("||") {
+                let k = gap
+                while k < s.len() {
+                    k = if quote(s.byte(k)) { hide_literal(s, k, 4, mut cuts) } else { k + 1 }
+                }
+                return
+            }
+            // `PASSWORD 'x'`
+            if gap > j && gap < s.len() && quote(s.byte(gap)) { let _ = hide_literal(s, gap, 1, mut cuts) }
+            continue
+        }
+        let v = gap
+        if sep {
+            while v < s.len() && (s.byte(v) == '=' || s.byte(v) == ':' || s.byte(v) == '>' || s.byte(v) == ',') { v += 1 }
+            v = skip_blank(s, v)
+        } else if gap == j || !(name.starts_with("-") || before == ' ' && from >= 4 && piece(s, 0, from).trim() == "ENV") && !(gap < s.len() && quote(s.byte(gap))) {
+            continue
+        }
+        if v >= s.len() { continue }
+        if quote(s.byte(v)) {
+            let _ = hide_literal(s, v, 1, mut cuts)
+            continue
+        }
+        for scheme in ["Bearer ", "Basic "] {
+            if piece(s, v, s.len()).starts_with(scheme) { v += scheme.len() }
+        }
+        let end = if kind == "yaml" { bare_end(s, v, "#") } else { bare_end(s, v, " \t;") }
+        let value = piece(s, v, end).trim()
+        if !harmless(value) && value != "|" && value != ">" && value != "|-" { cuts.push(Cut { from: v, to: v + value.len() }) }
+    }
+}
+
+/// `scheme://user:password@host`.
+priv fn in_urls(s: str, mut cuts: Vec<Cut>) {
+    let at: u64 = 0
+    while at < s.len() {
+        let p = s.find_from("://", at) catch { _ => return }
+        let start = p + 3
+        let j = start
+        let colon = std.u64.MAX
+        let sign = std.u64.MAX
+        while j < s.len() && !quote(s.byte(j)) && s.byte(j) != '/' && s.byte(j) > ' ' {
+            if s.byte(j) == ':' && colon == std.u64.MAX { colon = j }
+            if s.byte(j) == '@' { sign = j }
+            j += 1
+        }
+        if sign != std.u64.MAX && colon < sign && !harmless(piece(s, colon + 1, sign)) { cuts.push(Cut { from: colon + 1, to: sign }) }
+        at = start
+    }
+}
+
+/// Tokens recognisable by their prefix alone.
+priv fn known_tokens(s: str, mut cuts: Vec<Cut>) {
+    for prefix in ["sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "whsec_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "AKIA", "ASIA", "AIza", "ya29.", "SG.", "npm_", "dp.st.", "dp.pt.", "dp.sa.", "eyJ", "AGE-SECRET-KEY-"] {
+        let at: u64 = 0
+        while at < s.len() {
+            let p = s.find_from(prefix, at) catch { _ => break }
+            at = p + prefix.len()
+            if p > 0 && (word_byte(s.byte(p - 1)) || s.byte(p - 1) == '-') { continue }
+            let j = at
+            let digit = false
+            while j < s.len() && name_byte(s.byte(j)) {
+                if s.byte(j) >= '0' && s.byte(j) <= '9' { digit = true }
+                j += 1
+            }
+            if j - at >= 12 && digit { cuts.push(Cut { from: p, to: j }) }
+        }
+    }
+}
+
+priv fn cut_out(s: str, mut cuts: Vec<Cut>) -> str {
+    if cuts.len() == 0 { return s.clone() }
+    cuts.sort_by { a, b => a.from.cmp(b.from) }
+    let out = ""
+    let done: u64 = 0
+    for c in cuts {
+        if c.from < done {
+            done = std.num.max(done, c.to)
+            continue
+        }
+        out.push(piece(s, done, c.from))
+        out.push(HIDDEN)
+        done = c.to
+    }
+    out.push(piece(s, done, s.len()))
+    out
+}
+
+/// What can be told from any printed line: URL passwords and prefixed tokens.
+pub fn scrub(s: str) -> str {
+    let cuts: Vec<Cut> = []
+    in_urls(s, mut cuts)
+    known_tokens(s, mut cuts)
+    cut_out(s, mut cuts)
+}
+
+priv fn indent_of(s: str) -> u64 { skip_blank(s, 0) }
+
+/// The lines of one file as they may be printed. Takes the whole file: key blocks, YAML block
+/// scalars and `name:` / `value:` pairs span lines.
+pub fn redacted(path: str, lines: [str]) -> Vec<str> {
+    let lang = language_of(path)
+    let kind = if !lang.is_empty() && lang != "sh" && lang != "make" { "code" } else if path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".toml") || path.ends_with(".ini") || path.ends_with(".md") { "yaml" } else { "words" }
+    let out: Vec<str> = []
+    let in_key = false
+    // lines indented deeper than this belong to a secret block scalar
+    let block = std.u64.MAX
+    let named = false
+    for line in lines {
+        if in_key {
+            if line.contains("-----END") {
+                in_key = false
+                out.push(line.clone())
+            } else {
+                out.push(HIDDEN.clone())
+            }
+            continue
+        }
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            let head = line.find("PRIVATE KEY") catch { _ => 0 }
+            let after = head + 11
+            let dashes = line.find_from("-----", after) catch { _ => line.len() }
+            let body = std.num.min(dashes + 5, line.len())
+            let rest = piece(line, body, line.len())
+            if rest.trim().len() < 8 {
+                in_key = true
+                out.push(line.clone())
+            } else {
+                in_key = !rest.contains("-----END")
+                out.push("${piece(line, 0, body)}$HIDDEN")
+            }
+            continue
+        }
+        if block != std.u64.MAX {
+            if line.trim().is_empty() || indent_of(line) > block {
+                out.push(if line.trim().is_empty() { "" } else { "${piece(line, 0, indent_of(line))}$HIDDEN" })
+                continue
+            }
+            block = std.u64.MAX
+        }
+        let cuts: Vec<Cut> = []
+        by_name(line, kind, mut cuts)
+        let body = line.trim()
+        if named && (body.starts_with("value:") || body.starts_with("\"value\":")) {
+            let v = skip_blank(line, (line.find(":") catch { _ => 0 }) + 1)
+            if v < line.len() {
+                if quote(line.byte(v)) { let _ = hide_literal(line, v, 1, mut cuts) } else if !harmless(piece(line, v, line.len())) { cuts.push(Cut { from: v, to: line.len() }) }
+            }
+        }
+        if !body.is_empty() {
+            let pair = body.replace("\"", "").replace(",", "")
+            named = (pair.starts_with("name:") || pair.starts_with("- name:")) && secret_name(piece(pair, (pair.find(":") catch { _ => 0 }) + 1, pair.len()).trim())
+        }
+        if kind == "yaml" && (body.ends_with("|") || body.ends_with(">") || body.ends_with("|-") || body.ends_with(">-")) {
+            if secret_name(body.split(":")[0]) { block = indent_of(line) }
+        }
+        in_urls(line, mut cuts)
+        known_tokens(line, mut cuts)
+        out.push(cut_out(line, mut cuts))
+    }
+    out
+}
+
+/// The last line of defence over a whole answer: names, headings and paths.
+pub fn scrub_all(out: std.bytes.Bytes) -> std.bytes.Bytes {
+    let text = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed => return std.bytes.Bytes.new() }
+    let done = std.bytes.Bytes.with_capacity(out.len())
+    let parts = text.split("\n")
+    for i in 0..parts.len() {
+        if i > 0 { done.push_str("\n") }
+        done.push_str(scrub(parts[i]))
+    }
+    done
+}

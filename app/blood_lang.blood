@@ -1,0 +1,528 @@
+namespace codemap
+
+// A token scanner, not a parser: it only has to skip comments and strings, spot `fn name` and `name(`,
+// and follow braces to know which function a call is in.
+// With `ts` it is also the fallback for TS files the grammar cannot parse: there the enclosing name is
+// only the nearest top-level declaration above the call.
+
+pub struct Tok {
+    pub text: str,
+    pub line: u64,
+    pub word: bool,
+}
+
+pub struct Lexed {
+    pub toks: Vec<Tok>,
+    pub bad_line: u64,
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+/// In TS a `/` starts a regex only where a value can start; its quotes must not open a string.
+priv fn opens_regex(toks: [Tok]) -> bool {
+    if toks.len() == 0 { return true }
+    let prev = toks[toks.len() - 1].text.clone()
+    prev == "(" || prev == "," || prev == "=" || prev == ":" || prev == "[" || prev == "!" || prev == "&" || prev == "|" || prev == "?" || prev == "{" || prev == ";" || prev == "=>" || prev == "return"
+}
+
+/// The offset past the `/` that closes the regex opened at `from`, or `from` if the line has none.
+priv fn regex_end(src: [u8], from: u64) -> u64 {
+    let class = false
+    let i = from + 1
+    while i < src.len() && src[i] != '\n' {
+        let c = src[i]
+        if c == '\\' { i += 1 } else if c == '[' { class = true } else if c == ']' { class = false } else if c == '/' && !class { return i + 1 }
+        i += 1
+    }
+    from
+}
+
+priv fn byte_at(src: [u8], i: u64) -> u8 {
+    if i < src.len() { src[i] } else { 0 }
+}
+
+/// The literal with its quotes, so it never compares equal to punctuation or a word. Empty-ish when it
+/// is not valid UTF-8 on its own (a template cut by `${`).
+priv fn string_tok(src: [u8], from: u64, to: u64, line: u64) -> Tok {
+    let end = if to > src.len() { src.len() } else { to }
+    let text = try { std.text.from_utf8_slice(src[from..end])? } catch { std.Malformed => "\"" }
+    Tok { text, line, word: false }
+}
+
+/// `quote` is 0 for code, 1 or 3 for the number of `"` that close the string, 2 for a TS template.
+pub fn lex(src: [u8], lang: str) -> Lexed fails { std.Malformed } {
+    let ts = lang == "ts" || lang == "tsx" || lang == "js"
+    let rust = lang == "rust"
+    let res = lang == "rescript"
+    let out = Lexed { toks: [], bad_line: 0 }
+    // one entry per open `${`: the string kind to return to and the brace depth inside it
+    let resume: Vec<u64> = []
+    let depths: Vec<u64> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    let quote: u64 = 0
+    // where the open string started; only import specifiers read a string token's text
+    let opened: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if c == '\n' {
+            line += 1
+            i += 1
+        } else if quote > 0 {
+            if c == '\\' {
+                if byte_at(src, i + 1) == '\n' { line += 1 }
+                i += 2
+            } else if !ts && c == '$' && byte_at(src, i + 1) == '$' {
+                i += 2
+            } else if lang != "c" && c == '$' && byte_at(src, i + 1) == '{' {
+                resume.push(quote)
+                depths.push(0)
+                quote = 0
+                i += 2
+            } else if c == '`' && quote == 2 {
+                i += 1
+                quote = 0
+                out.toks.push(string_tok(src, opened, i, line))
+            } else if c == '"' && (quote == 1 || (quote == 3 && byte_at(src, i + 1) == '"' && byte_at(src, i + 2) == '"')) {
+                i += quote
+                quote = 0
+                out.toks.push(string_tok(src, opened, i, line))
+            } else {
+                i += 1
+            }
+        } else if c == '/' && byte_at(src, i + 1) == '/' {
+            while i < src.len() && src[i] != '\n' { i += 1 }
+        } else if c == '/' && byte_at(src, i + 1) == '*' {
+            // shortcut: nested comments (Rust, ReScript) close at the first `*/`; only the fallback reads this
+            i += 2
+            while i < src.len() && !(src[i] == '*' && byte_at(src, i + 1) == '/') {
+                if src[i] == '\n' { line += 1 }
+                i += 1
+            }
+            i += 2
+        } else if ts && c == '/' && regex_end(src, i) > i && opens_regex(out.toks.view_of()) {
+            i = regex_end(src, i)
+        } else if c == '"' {
+            opened = i
+            quote = if byte_at(src, i + 1) == '"' && byte_at(src, i + 2) == '"' { 3 } else { 1 }
+            i += quote
+        } else if (ts || res) && c == '`' {
+            quote = 2
+            opened = i
+            i += 1
+        } else if c == '\'' && (rust || res) && byte_at(src, i + 2) != '\'' && byte_at(src, i + 1) != '\\' {
+            // a lifetime, label or type variable, not a char literal
+            i += 1
+        } else if c == '\'' {
+            opened = i
+            i += 1
+            while i < src.len() && src[i] != '\'' && src[i] != '\n' {
+                i += if src[i] == '\\' { 2 } else { 1 }
+            }
+            i += 1
+            out.toks.push(string_tok(src, opened, i, line))
+        } else if c == 'r' && (byte_at(src, i + 1) == '"' || (byte_at(src, i + 1) == '#' && (byte_at(src, i + 2) == '"' || byte_at(src, i + 2) == '#'))) {
+            // raw string: r"..", r#".."#, r"""..""" (verbatim, closes on quotes then the same hashes)
+            let j = i + 1
+            let hashes: u64 = 0
+            while byte_at(src, j) == '#' {
+                hashes += 1
+                j += 1
+            }
+            let quotes: u64 = if byte_at(src, j + 1) == '"' && byte_at(src, j + 2) == '"' { 3 } else { 1 }
+            j += quotes
+            let closed = false
+            while j < src.len() && !closed {
+                if src[j] == '\n' { line += 1 }
+                let n: u64 = 0
+                while n < quotes && byte_at(src, j + n) == '"' { n += 1 }
+                let h: u64 = 0
+                while n == quotes && h < hashes && byte_at(src, j + n + h) == '#' { h += 1 }
+                if n == quotes && h == hashes {
+                    j += n + h
+                    closed = true
+                } else {
+                    j += 1
+                }
+            }
+            if !closed { out.bad_line = line }
+            out.toks.push(string_tok(src, i, j, line))
+            i = j
+        } else if is_word(c) {
+            let j = i
+            // `r#name` is a raw identifier
+            if c == 'r' && byte_at(src, i + 1) == '#' { j += 2 }
+            let start = j
+            while j < src.len() && is_word(src[j]) { j += 1 }
+            out.toks.push(Tok { text: std.text.from_utf8_slice(src[start..j])?, line, word: true })
+            i = j
+        } else if c == '=' && byte_at(src, i + 1) == '>' {
+            out.toks.push(Tok { text: "=>", line, word: false })
+            i += 2
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else {
+            if c == '{' && depths.len() > 0 {
+                depths[depths.len() - 1] += 1
+            }
+            if c == '}' && depths.len() > 0 {
+                if depths[depths.len() - 1] == 0 {
+                    let _ = depths.pop() catch { _ => 0 }
+                    quote = resume.pop() catch { _ => 0 }
+                    i += 1
+                    continue
+                }
+                depths[depths.len() - 1] -= 1
+            }
+            out.toks.push(Tok { text: std.text.from_utf8_slice(src[i..i + 1])?, line, word: false })
+            i += 1
+        }
+    }
+    if quote > 0 || resume.len() > 0 { out.bad_line = line }
+    out
+}
+
+priv fn text_at(toks: [Tok], i: u64) -> str {
+    if i < toks.len() { toks[i].text.clone() } else { "" }
+}
+
+priv fn def_keyword(w: str, ts: bool) -> bool {
+    if ts { return w == "function" || w == "class" || w == "interface" || w == "type" || w == "enum" || w == "const" }
+    w == "external" || w == "module" || w == "mod" || w == "static" || w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "type" || w == "const" || w == "service" || w == "layer" || w == "effect"
+}
+
+priv fn not_a_call(w: str) -> bool {
+    w == "if" || w == "while" || w == "match" || w == "for" || w == "in" || w == "return" || w == "fn" || w == "let" || w == "is" || w == "loop" || w == "break" || w == "else" || w == "requires" || w == "fail" || w == "pub" || w == "priv"
+}
+
+/// Whether the tokens after `name` at `i` make it a call: `(`, `<..>(` or a trailing closure.
+priv fn called(toks: [Tok], i: u64, method: bool) -> bool {
+    let next = text_at(toks, i + 1)
+    if next == "(" { return true }
+    if next == "<" {
+        let depth: u64 = 0
+        for j in i + 1..toks.len() {
+            let t = toks[j].text.clone()
+            if t == "<" { depth += 1 } else if t == ">" {
+                depth -= 1
+                if depth == 0 { return text_at(toks, j + 1) == "(" }
+            } else if !toks[j].word && t != "," && t != "." && t != "[" && t != "]" { return false }
+        }
+        return false
+    }
+    if next == "{" && method {
+        if text_at(toks, i + 2) == "=>" || text_at(toks, i + 3) == "=>" { return true }
+        if text_at(toks, i + 2) == "(" {
+            for j in i + 3..toks.len() {
+                if toks[j].text == ")" { return text_at(toks, j + 1) == "=>" }
+            }
+        }
+    }
+    false
+}
+
+/// A bare name in a value position: `f(save)`, `{ run: save }`.
+priv fn passed(toks: [Tok], i: u64) -> bool {
+    if i == 0 { return false }
+    let prev = toks[i - 1].text.clone()
+    let next = text_at(toks, i + 1)
+    (prev == "(" || prev == "," || prev == ":" || prev == "=") && (next == ")" || next == "," || next == "}")
+}
+
+/// A JSX attribute passing a function: `on={save}`.
+priv fn attribute(toks: [Tok], i: u64) -> bool {
+    i >= 2 && toks[i - 1].text == "{" && toks[i - 2].text == "=" && text_at(toks, i + 1) == "}"
+}
+
+/// Last line of the definition whose name is at `from`: the close of its body, or the last line
+/// before whatever comes next when it has none.
+priv fn block_end(toks: [Tok], from: u64, ts: bool) -> u64 {
+    let nested: u64 = 0
+    let last = toks[from].line
+    let i = from + 1
+    while i < toks.len() {
+        let t = toks[i].text.clone()
+        if t == "(" || t == "[" { nested += 1 } else if (t == ")" || t == "]") && nested > 0 { nested -= 1 }
+        if nested == 0 {
+            if t == "{" {
+                let braces: u64 = 0
+                let k = i
+                while k < toks.len() {
+                    if toks[k].text == "{" { braces += 1 } else if toks[k].text == "}" {
+                        braces -= 1
+                        if braces == 0 { break }
+                    }
+                    k += 1
+                }
+                if k >= toks.len() { return toks[toks.len() - 1].line }
+                let prev = toks[i - 1].text.clone()
+                let after = text_at(toks, k + 1)
+                if prev != "needs" && prev != "fails" && prev != "ensures" && prev != "requires" && prev != "from" && after != "from" && after != "|" && after != "&" { return toks[k].line }
+                last = toks[k].line
+                i = k + 1
+                continue
+            }
+            if t == "}" || t == ";" && ts || t == "pub" || t == "priv" || t == "@" || t == "export" || t == "test" || def_keyword(t, ts) && i + 1 < toks.len() && toks[i + 1].word { return last }
+        }
+        last = toks[i].line
+        i += 1
+    }
+    last
+}
+
+priv fn unquoted(t: str) -> str {
+    if t.len() >= 2 && (t.starts_with("\"") || t.starts_with("'") || t.starts_with("`")) { t[1..t.len() - 1].clone() } else { "" }
+}
+
+priv fn binding(mut out: Vec<Rec>, local: str, imported: str, spec: str, line: u64) {
+    if !spec.is_empty() { out.push(Rec { tag: "I", line, end: line, name: local.clone(), info: "$imported $spec", of: "" }) }
+}
+
+/// `import .. from "x"`, `export .. from "x"` and `export * from "x"`; `export { a }` of an import needs no record.
+priv fn imports(toks: [Tok], mut out: Vec<Rec>) {
+    for i in 0..toks.len() {
+        if toks[i].text != "import" && toks[i].text != "export" { continue }
+        let line = toks[i].line
+        let j = i + 1
+        if text_at(toks, j) == "(" {
+            dynamic(toks, i, mut out)
+            continue
+        }
+        if text_at(toks, j) == "type" { j += 1 }
+        if text_at(toks, j) == "*" {
+            if text_at(toks, j + 1) == "from" { binding(mut out, "*", "*", unquoted(text_at(toks, j + 2)), line) }
+            continue
+        }
+        let default = ""
+        if toks[i].text == "import" && j < toks.len() && toks[j].word {
+            default = toks[j].text.clone()
+            j += 1
+            if text_at(toks, j) == "," { j += 1 }
+        }
+        let locals: Vec<str> = []
+        let names: Vec<str> = []
+        if text_at(toks, j) == "{" {
+            j += 1
+            while j < toks.len() && toks[j].text != "}" {
+                if toks[j].text == "type" && j + 1 < toks.len() && toks[j + 1].word && toks[j + 1].text != "as" { j += 1 }
+                if toks[j].word {
+                    let imported = toks[j].text.clone()
+                    let local = imported.clone()
+                    if text_at(toks, j + 1) == "as" {
+                        j += 2
+                        local = text_at(toks, j)
+                    }
+                    names.push(imported)
+                    locals.push(local)
+                }
+                j += 1
+            }
+            j += 1
+        }
+        if text_at(toks, j) != "from" { continue }
+        let spec = unquoted(text_at(toks, j + 1))
+        if !default.is_empty() { binding(mut out, default, "default", spec, line) }
+        for k in 0..names.len() { binding(mut out, locals[k], names[k], spec, line) }
+    }
+}
+
+/// `const { a, b: c } = await import("x")`, with `import` at token `i`.
+priv fn dynamic(toks: [Tok], i: u64, mut out: Vec<Rec>) {
+    if i < 4 || toks[i - 1].text != "await" || toks[i - 2].text != "=" || toks[i - 3].text != "}" { return }
+    let spec = unquoted(text_at(toks, i + 2))
+    let j = i - 4
+    while j > 0 && toks[j].text != "{" { j -= 1 }
+    let k = j + 1
+    while k < i - 3 {
+        if toks[k].word {
+            let imported = toks[k].text.clone()
+            let local = imported.clone()
+            if text_at(toks, k + 1) == ":" {
+                k += 2
+                local = text_at(toks, k)
+            }
+            binding(mut out, local, imported, spec, toks[i].line)
+        }
+        k += 1
+    }
+}
+
+/// The import records of a TS file.
+pub fn ts_imports(src: [u8], mut out: Vec<Rec>) fails { std.Malformed } {
+    let lexed = lex(src, "ts")?
+    imports(lexed.toks.view_of(), mut out)
+}
+
+priv struct Frame {
+    name: str,
+    depth: u64,
+    body: bool,
+}
+
+priv fn c_keyword(w: str) -> bool {
+    w == "if" || w == "while" || w == "for" || w == "switch" || w == "return" || w == "sizeof" || w == "typeof" || w == "defined" || w == "do" || w == "else" || w == "__attribute__"
+}
+
+/// The index of the `)` closing the `(` at `open`, or the token count.
+priv fn closing(toks: [Tok], open: u64) -> u64 {
+    let nested: u64 = 0
+    for k in open..toks.len() {
+        if toks[k].text == "(" { nested += 1 } else if toks[k].text == ")" {
+            nested -= 1
+            if nested == 0 { return k }
+        }
+    }
+    toks.len()
+}
+
+/// The `{` of a body opening after the `)` at `from`, past annotations like `__releases(x)`; 0 if none.
+priv fn body_of(toks: [Tok], from: u64) -> u64 {
+    let j = from + 1
+    while j < toks.len() {
+        let t = toks[j].text.clone()
+        if t == "{" { return j }
+        if !(t.starts_with("__") || t == "const") { return 0 }
+        j = if text_at(toks, j + 1) == "(" { closing(toks, j + 1) + 1 } else { j + 1 }
+    }
+    0
+}
+
+/// C has no `fn` keyword: a definition is a `name(..) {` outside every brace.
+// shortcut: macro-generated names (SYSCALL_DEFINEn, DEFINE_*) are listed under the macro's name, and
+// braces unbalanced across `#ifdef` branches shift the depth for the rest of the file
+priv fn scan_c(toks: [Tok], bad_line: u64) -> Extract {
+    let out = Extract { recs: [], bad_line }
+    let depth: u64 = 0
+    // the function or macro around the tokens, and the record of the open function
+    let inside = "<top>"
+    let open = std.u64.MAX
+    // first token past the current `#define`
+    let macro_end: u64 = 0
+    let macro_name = ""
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i].text.clone()
+        if t == "#" && (i == 0 || toks[i - 1].line < toks[i].line) {
+            // a directive runs to the end of its line, further while a line ends in `\`
+            let j = i + 1
+            while j < toks.len() && (toks[j].line == toks[j - 1].line || toks[j - 1].text == "\\") { j += 1 }
+            if text_at(toks, i + 1) == "define" && i + 2 < j {
+                macro_name = toks[i + 2].text.clone()
+                macro_end = j
+                out.recs.push(Rec { tag: "D", line: toks[i].line, end: toks[j - 1].line, name: macro_name.clone(), info: "macro", of: "" })
+                i += 3
+            } else {
+                i = j
+            }
+            continue
+        }
+        let in_macro = i < macro_end
+        if t == "{" && !in_macro {
+            depth += 1
+        } else if t == "}" && !in_macro {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 {
+                if open != std.u64.MAX { out.recs[open].end = toks[i].line }
+                open = std.u64.MAX
+                inside = "<top>"
+            }
+        } else if toks[i].word {
+            let next = text_at(toks, i + 1)
+            let prev = if i == 0 { "" } else { toks[i - 1].text.clone() }
+            if (t == "struct" || t == "enum" || t == "union") && depth == 0 && !in_macro && i + 2 < toks.len() && toks[i + 1].word && toks[i + 2].text == "{" {
+                out.recs.push(Rec { tag: "D", line: toks[i].line, end: block_end(toks, i + 1, true), name: next.clone(), info: t.clone(), of: "" })
+                i += 2
+                continue
+            }
+            if next == "(" && !c_keyword(t) {
+                let body: u64 = if depth == 0 && !in_macro { body_of(toks, closing(toks, i + 1)) } else { 0 }
+                if body > 0 {
+                    inside = t.clone()
+                    open = out.recs.len()
+                    out.recs.push(Rec { tag: "D", line: toks[i].line, end: toks[i].line, name: t.clone(), info: "function", of: "" })
+                    // the annotations before the body are not definitions
+                    i = body
+                    continue
+                } else if depth > 0 || in_macro {
+                    let member = prev == "." || prev == ">" && i >= 2 && toks[i - 2].text == "-"
+                    out.recs.push(Rec { tag: if member { "M" } else { "C" }, line: toks[i].line, end: toks[i].line, name: t.clone(), info: if in_macro { macro_name.clone() } else { inside.clone() }, of: "" })
+                }
+            } else if passed(toks, i) || prev == "&" && (next == "," || next == ")" || next == ";") {
+                out.recs.push(Rec { tag: "R", line: toks[i].line, end: toks[i].line, name: t.clone(), info: if in_macro { macro_name.clone() } else { inside.clone() }, of: "" })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn scan(src: [u8], lang: str) -> Extract fails { std.Malformed } {
+    let ts = lang == "ts" || lang == "tsx" || lang == "js"
+    let lexed = lex(src, lang)?
+    let top = "<top>"
+    let toks = lexed.toks.view_of()
+    if lang == "c" { return scan_c(toks, lexed.bad_line) }
+    let out = Extract { recs: [], bad_line: lexed.bad_line }
+    let frames: Vec<Frame> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i].text.clone()
+        let prev = if i == 0 { "" } else { toks[i - 1].text.clone() }
+        if t == "{" {
+            // `needs {..}`, `fails {..}` and friends sit between the signature and the body
+            let clause = prev == "needs" || prev == "fails" || prev == "ensures" || prev == "requires" || prev == "from"
+            if frames.len() > 0 && !clause && !frames[frames.len() - 1].body && frames[frames.len() - 1].depth == depth {
+                frames[frames.len() - 1].body = true
+            }
+            depth += 1
+        } else if t == "}" {
+            if depth > 0 { depth -= 1 }
+            while frames.len() > 0 && (depth < frames[frames.len() - 1].depth || (depth == frames[frames.len() - 1].depth && frames[frames.len() - 1].body && text_at(toks, i + 1) != "from")) {
+                // a clause brace returns to the same depth before the body opens, so `body` is still false there
+                let _ = frames.pop() catch { _ => break }
+            }
+        } else if ((def_keyword(t, ts) || lang == "rescript" && t == "let") && i + 1 < toks.len() && toks[i + 1].word) || t == "test" && (text_at(toks, i + 1) == "{" || text_at(toks, i + 2) == "{" && !unquoted(text_at(toks, i + 1)).is_empty()) {
+            let j = i + 1
+            let name = t.clone()
+            if t != "test" {
+                name = toks[j].text.clone()
+                while text_at(toks, j + 1) == "." && j + 2 < toks.len() && toks[j + 2].word {
+                    j += 2
+                    name.push(".")
+                    name.push(toks[j].text)
+                }
+                out.recs.push(Rec { tag: "D", line: toks[j].line, end: block_end(toks, j, ts), name: name.clone(), info: t.clone(), of: "" })
+            }
+            if ts && depth == 0 { top = name.clone() }
+            if t == "fn" || t == "test" || t == "let" {
+                while frames.len() > 0 && !frames[frames.len() - 1].body && frames[frames.len() - 1].depth >= depth {
+                    let _ = frames.pop() catch { _ => break }
+                }
+                frames.push(Frame { name, depth, body: false })
+            }
+            i = if t == "test" { i + 1 } else { j + 1 }
+            continue
+        } else if toks[i].word && (lang == "blood" && passed(toks, i) || (lang == "tsx" || lang == "js") && attribute(toks, i)) {
+            let inside = if frames.len() > 0 { frames[frames.len() - 1].name.clone() } else { top.clone() }
+            out.recs.push(Rec { tag: "R", line: toks[i].line, end: toks[i].line, name: t.clone(), info: inside, of: "" })
+        } else if toks[i].word && !not_a_call(t) && called(toks, i, prev == ".") {
+            // walk back over `a.b.` to keep the written path; `@derive(..)` is an attribute, not a call
+            let j = i
+            let name = t.clone()
+            while j >= 2 && toks[j - 1].text == "." && toks[j - 2].word {
+                j -= 2
+                name = "${toks[j].text}.$name"
+            }
+            if j == 0 || toks[j - 1].text != "@" {
+                let inside = if frames.len() > 0 { frames[frames.len() - 1].name.clone() } else { top.clone() }
+                let tag = if prev == "." { "M" } else { "C" }
+                out.recs.push(Rec { tag, line: toks[i].line, end: toks[i].line, name, info: inside, of: "" })
+            }
+        }
+        i += 1
+    }
+    out
+}

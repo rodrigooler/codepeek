@@ -1,0 +1,11 @@
+bin/
+app/generated.blood
+.blood/
+audit/out/
+# local reports and audit scripts that name private repositories
+/AUDIT.md
+/BENCHMARK*.md
+/HEAD-TO-HEAD.md
+/IMPROVEMENTS.md
+/tasks.md
+/audit/

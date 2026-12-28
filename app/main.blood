@@ -1,0 +1,462 @@
+namespace codemap
+
+priv const HELP: str = """
+    usage: codemap def NAME [PATH]                  path:line-end kind name
+           codemap show NAME [PATH]                 source of each definition; NAME may be "METHOD /path"
+           codemap outline FILE                     line-end kind name, nested
+           codemap callers NAME [PATH] [--depth N]  path:line enclosing_function
+           codemap callees NAME [PATH]              what NAME calls: line callee path:line of the callee
+           codemap search PATTERN [PATH]            git grep -E matches with their enclosing symbol
+           codemap impact [BASE] [--depth N]        symbols changed since BASE (default HEAD) and their callers
+           codemap overview [PATH]                  one page: parts, imports, entry points, routes, tables, calls
+           codemap routes [PATTERN]                 METHOD /path  file:line  handler
+           codemap ask "TEXT" [PATH]                10 definitions closest in meaning (local embeddings)
+           codemap table NAME [PATH]                columns, indexes, constraints folded from migrations, then code
+           codemap migrations [PATH]                migration files in order: tables, `!` risks, `?` unread
+
+    Searches .ts, .tsx, .js, .jsx, .mjs, .cjs, .rs, .res, .resi, .c, .h and .blood files of the current git repo (tracked and untracked,
+    ignored excluded); also .go, .java, .py, .sh, .bash, .zsh, .sql, *.mk and Makefile. search covers every
+    text file except env files that are not examples. outline and show also read .md, .json, .yaml, .toml,
+    .ini, env examples and Dockerfiles (headings, key paths, stages). PATH keeps definitions whose path
+    contains it (callers: or is its file:line). When a name has several definitions, callers groups call sites
+    by definition; TS member calls go by their receiver (imports, new X(), annotations, this), library ones are
+    dropped; what cannot be placed is listed as ambiguous, not followed, and said to be unsure. No type checker.
+    A function passed by name is listed by callers and marked `ref`. Minified, bundled and
+    @generated JavaScript files have no symbols.
+    callees also takes a "METHOD /path" route; names with no definition here are listed as `not in repo`,
+    and a member call matched on its name alone is marked `(by name)`.
+    Test files are summed up in one `tests (N): file (n)` line under callers, search and impact;
+    --no-tests drops them. `--` ends the flags (a PATTERN starting with `-`).
+    Exit: 0 results, 1 nothing found (stderr says what), 2 bad usage or git/file error, 3 no embedding server.
+    Secret-looking values (password, token, key, URL passwords, private keys) print as [redacted].
+    table and migrations read *.sql under a `migrations` directory and the query() literals of TypeORM
+    migrations, as text: nothing is run and no database is contacted. Secret-looking values are
+    printed as [redacted] by every command.
+    overview takes a folder (from the current one); parts are packages, else folders. Call counts and
+    definition lookups are by name only; C includes and Rust `use` are not read.
+    routes reads Hono, Elysia, Express, NestJS, Next.js app router and axum; test files are left out.
+    ask needs the llama-server socket ($$CODEMAP_EMBED_SOCK, else ~/.local/share/codemap/embed.sock) and
+    indexes on first use; code is sent to nothing else.
+    """
+
+pub struct FileRef {
+    pub path: str,
+    // blob id from the index; empty when the worktree copy differs or is untracked
+    pub blob: str,
+}
+
+/// On macOS `/usr/bin/git` is a shim that looks the real one up on every run (about 4 ms a spawn):
+/// run its target directly when the shim is what PATH would give.
+pub fn git_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DEVELOPER_DIR").is_some() { return "git" }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !(try { std.sys.Fs.exists("$dir/git")? } catch { std.sys.IoError { .. } => false }) { continue }
+        if dir != "/usr/bin" { break }
+        for real in ["/var/db/xcode_select_link/usr/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git"] {
+            if try { std.sys.Fs.exists(real)? } catch { std.sys.IoError { .. } => false } { return real.clone() }
+        }
+        break
+    }
+    "git"
+}
+
+pub fn git(dir: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    run_git(git_program(), dir, args)?
+}
+
+/// For forks: looking the program up reads the environment, which a worker may not.
+priv fn run_git(program: str, dir: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir.clone()
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.clone()
+}
+
+pub fn is_js(path: str) -> bool {
+    path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs")
+}
+
+priv fn is_make(path: str) -> bool {
+    path.ends_with(".mk") || path == "Makefile" || path.ends_with("/Makefile") || path == "makefile" || path.ends_with("/makefile") || path.ends_with("GNUmakefile")
+}
+
+/// Read by `line_scan`, not by a grammar.
+pub fn by_lines(lang: str) -> bool {
+    lang == "py" || lang == "sh" || lang == "sql" || lang == "make"
+}
+
+/// A bundle or generated file: no symbols in it are worth listing. `search` still shows its lines.
+priv fn bundled(src: [u8]) -> bool {
+    let newlines: u64 = 0
+    for b in src {
+        if b == '\n' { newlines += 1 }
+    }
+    if src.len() / (newlines + 1) > 200 { return true }
+    let head = std.num.min(src.len(), 300)
+    let text = try { std.text.from_utf8_slice(src[0..head])? } catch { std.Malformed => "" }
+    text.contains("@generated")
+}
+
+pub fn language_of(path: str) -> str {
+    if is_js(path) { "js" } else if path.ends_with(".tsx") { "tsx" } else if path.ends_with(".ts") { "ts" } else if path.ends_with(".rs") { "rust" } else if path.ends_with(".res") || path.ends_with(".resi") { "rescript" } else if path.ends_with(".c") || path.ends_with(".h") { "c" } else if path.ends_with(".blood") { "blood" } else if path.ends_with(".go") { "go" } else if path.ends_with(".java") { "java" } else if path.ends_with(".py") { "py" } else if path.ends_with(".sh") || path.ends_with(".bash") || path.ends_with(".zsh") { "sh" } else if path.ends_with(".sql") { "sql" } else if is_make(path) { "make" } else { "" }
+}
+
+pub fn listing(program: str) -> Vec<FileRef> needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero } {
+    // the three git runs are most of a warm query, so they overlap
+    // "R path" is deleted, "C path" modified: one stat pass over the checkout for both
+    let (changed, staged, others) = all {
+        run_git(program.clone(), "", ["ls-files", "-z", "--full-name", "-t", "-d", "-m", "--", ":/"])?,
+        run_git(program.clone(), "", ["ls-files", "-z", "--full-name", "-s", "--", ":/"])?,
+        run_git(program.clone(), "", ["ls-files", "-z", "--full-name", "-o", "--exclude-standard", "--", ":/"])?,
+    }
+    let deleted = Set.new<str>()
+    let dirty = Set.new<str>()
+    for row in changed.split("\0") {
+        if row.len() < 3 { continue }
+        let path: str = row[2..row.len()].clone()
+        if row.starts_with("R ") { let _ = deleted.insert(path) } else { let _ = dirty.insert(path) }
+    }
+    let files = Map.new<str, str>()
+    // "<mode> <blob> <stage>\t<path>"; symlinks and submodules have no source of their own
+    for row in staged.split("\0") {
+        let cut = row.find("\t") catch { _ => continue }
+        if !row.starts_with("100") || deleted.contains(row[cut + 1..row.len()]) { continue }
+        let path: str = row[cut + 1..row.len()].clone()
+        let blob: str = if dirty.contains(path) { "" } else { row[7..47].clone() }
+        files.insert(path, blob)
+    }
+    for p in others.split("\0") {
+        files.insert(p.clone(), "")
+    }
+    let paths: Vec<str> = []
+    for p in files.keys_view() {
+        if !language_of(p).is_empty() || p == "package.json" || p.ends_with("/package.json") { paths.push(p.clone()) }
+    }
+    paths.sort()
+    let out: Vec<FileRef> = []
+    for p in move paths {
+        let blob = files.lookup(p) ?? ""
+        out.push(FileRef { path: p, blob })
+    }
+    out
+}
+
+pub struct Engine {
+    pub cache: str,
+    pub ts: Grammar,
+    pub tsx: Grammar,
+    pub rust: Grammar,
+    pub rescript: Grammar,
+    pub c: Grammar,
+    pub go: Grammar,
+    pub java: Grammar,
+}
+
+priv fn entry_path(cache: str, lang: str, blob: str) -> str {
+    "$cache/$lang/${blob[0..2]}/${blob[2..blob.len()]}"
+}
+
+priv fn load(cache: str, lang: str, blob: str) -> Option<Extract> needs { std.sys.Fs } fails { std.Malformed } {
+    let text = std.sys.Fs.read_text(entry_path(cache, lang, blob)) catch { _ => { return .None } }
+    decode_entry(text)?
+}
+
+/// The records of one file, from the cache when its content was seen before.
+pub fn extract(e: Engine, top: str, f: FileRef) -> Extract needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let lang = if is_js(f.path) && (f.path.contains(".min.") || f.path.contains(".bundle.")) { return Extract { recs: [], bad_line: 0 } } else { language_of(f.path) }
+    if !f.blob.is_empty() {
+        if load(e.cache, lang, f.blob)? is .Some(x) { return x }
+    }
+    let src = std.sys.Fs.read("$top/${f.path}")?
+    // keyed by the bytes actually read, so an edit racing the listing cannot poison an entry
+    // shortcut: files rewritten by git filters (CRLF, LFS) never match their index id and are hashed every run
+    let blob = blob_id(src.view_of())?
+    if load(e.cache, lang, blob)? is .Some(x) { return x }
+    let x = if lang == "js" && bundled(src.view_of()) {
+        Extract { recs: [], bad_line: 0 }
+    } else if lang == "blood" {
+        scan(src.view_of(), "blood")?
+    } else if by_lines(lang) {
+        line_scan(src.view_of(), lang)?
+    } else {
+        let g = if lang == "go" { e.go } else if lang == "java" { e.java } else if lang == "tsx" || lang == "js" { e.tsx } else if lang == "rust" { e.rust } else if lang == "rescript" { e.rescript } else if lang == "c" { e.c } else { e.ts }
+        let tree = extract_tree(g, src.view_of(), lang == "ts" || lang == "tsx" || lang == "js")?
+        // the runtime has no real error recovery, so a failed tree finds next to nothing
+        let got = if tree.bad_line == 0 {
+            tree
+        } else {
+            let approx = scan(src.view_of(), lang)?
+            approx.bad_line = tree.bad_line
+            approx
+        }
+        if lang == "ts" || lang == "tsx" || lang == "js" { ts_imports(src.view_of(), mut got.recs)? }
+        if lang != "rescript" && lang != "c" && lang != "go" && lang != "java" { route_records(src.view_of(), lang, mut got.recs)? }
+        got
+    }
+    let path = entry_path(e.cache, lang, blob)
+    let entry = encode_entry(x)?
+    try {
+        std.sys.Fs.make_dir_all("${e.cache}/$lang/${blob[0..2]}")?
+        std.sys.Fs.write_atomic(path, entry.view_of())?
+    } catch {
+        err => std.sys.Stdio.eprintln("codemap: cache not written: $err"),
+    }
+    x
+}
+
+priv fn unparsed(repo: Repo) -> Vec<File> {
+    let out: Vec<File> = []
+    for f in repo.files {
+        if f.bad > 0 { out.push(File { path: f.path.clone(), shown: f.shown.clone(), recs: [], bad: f.bad }) }
+    }
+    out
+}
+
+/// What an empty answer of `cmd` means: a wrong name, a wrong PATH, or really none.
+priv fn nothing(repo: Repo, cmd: str, name: str, path: str) -> str {
+    if !path.is_empty() && !(repo.files.view_of().any { f => f.path.contains(path) }) { return "$path matches no source file" }
+    if cmd == "ask" { return "nothing to rank" }
+    if is_route(name) && (cmd == "show" || cmd == "callees") { return "no route $name (see codemap routes)" }
+    let kind = ""
+    let here = false
+    for f in repo.files {
+        for r in f.recs {
+            if r.tag == "D" && matches(r.name, name) {
+                kind = r.info.clone()
+                if f.path.contains(path) { here = true }
+            }
+        }
+    }
+    if kind.is_empty() { return if cmd == "callers" { "no definition named $name, and no calls of it" } else { "no definition named $name" } }
+    if !here { return "no definition of $name in a file matching $path" }
+    if cmd == "callees" { return "$name calls nothing" }
+    let types: Vec<str> = ["type", "interface", "struct", "enum", "trait", "union"]
+    let type_like = types.contains(kind.clone())
+    if type_like { "no calls of $name ($name is a $kind; try codemap search $name)" } else { "no calls of $name found" }
+}
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln("codemap: ${output.stderr.trim()}")
+                2
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("codemap: $path: $kind")
+                2
+            },
+            std.Malformed => {
+                std.sys.Stdio.eprintln("codemap: output of git is not UTF-8")
+                2
+            },
+            tree_sitter.BadTable | tree_sitter.BadQuery => {
+                std.sys.Stdio.eprintln("codemap: built-in grammar is broken; rebuild with build.sh")
+                2
+            },
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, tree_sitter.BadTable, tree_sitter.BadQuery } {
+    let all = std.os.args()
+    if all.len() == 1 && (all[0] == "--help" || all[0] == "-h") {
+        std.sys.Stdio.write_out(std.bytes.of_str(HELP).view_of())?
+        return 0
+    }
+    let args: Vec<str> = []
+    let depth: u64 = 1
+    let deep = false
+    let no_tests = false
+    let literal = false
+    let i: u64 = 0
+    while i < all.len() {
+        let a: str = all[i].clone()
+        i += 1
+        if literal || !a.starts_with("-") || a == "-" {
+            args.push(a)
+        } else if a == "--" {
+            literal = true
+        } else if a == "--depth" {
+            deep = true
+            depth = if i < all.len() { std.num.parse_u64(all[i]) catch { _ => 0 } } else { 0 }
+            i += 1
+        } else if a == "--no-tests" {
+            no_tests = true
+        } else if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out(std.bytes.of_str(HELP).view_of())?
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("codemap: unknown flag $a (see codemap --help; put `--` before a PATTERN starting with `-`)")
+            return 2
+        }
+    }
+    let cmd = if args.len() > 0 { args[0].clone() } else { "" }
+    let arg = if args.len() > 1 { args[1].clone() } else { "" }
+    let path = if args.len() > 2 { args[2].clone() } else { "" }
+    let known = cmd == "def" || cmd == "show" || cmd == "outline" || cmd == "callers" || cmd == "callees" || cmd == "search" || cmd == "impact" || cmd == "routes" || cmd == "ask" || cmd == "table" || cmd == "migrations" || cmd == "overview"
+    let extra = args.len() > 3 || (args.len() > 2 && (cmd == "outline" || cmd == "impact" || cmd == "overview")) || (args.len() > 2 && (cmd == "routes" || cmd == "migrations"))
+    if known && (deep && cmd != "callers" && cmd != "impact" || no_tests && cmd != "callers" && cmd != "search" && cmd != "impact") {
+        std.sys.Stdio.eprintln("codemap: $cmd does not take ${if deep { "--depth" } else { "--no-tests" }}")
+        return 2
+    }
+    if !known || depth == 0 || extra || (cmd != "impact" && cmd != "routes" && cmd != "migrations" && cmd != "overview" && arg.is_empty()) {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    // the git runs are most of a warm query, so rev-parse overlaps the listing where one is needed
+    let listed = cmd == "overview" || cmd == "def" || cmd == "show" || cmd == "callers" || cmd == "callees" || cmd == "impact" || cmd == "routes" || cmd == "outline" && doc_of(arg).is_empty()
+    let program = git_program()
+    let (found_at, files) = all {
+        run_git(program.clone(), "", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--show-prefix", "--git-common-dir"])?,
+        if listed { listing(program.clone())? } else { [] },
+    }
+    let where = found_at.split("\n")
+    let top = where[0].clone()
+    let prefix = where[1].clone()
+    if cmd == "table" || cmd == "migrations" {
+        let text = std.bytes.Bytes.new()
+        if cmd == "table" {
+            if !table(top, prefix, arg, path, mut text)? {
+                std.sys.Stdio.eprintln("codemap: no table $arg in the migrations or the code")
+                return 1
+            }
+        } else {
+            migrations(top, prefix, arg, mut text)?
+            if text.len() == 0 {
+                std.sys.Stdio.eprintln("codemap: no migration files (a `migrations` directory with .sql or TypeORM files)")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(scrub_all(text).view_of())?
+        return 0
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        std.sys.Stdio.eprintln("codemap: HOME is not set")
+        return 2
+    }
+    let engine = Engine {
+        cache: "$home/.cache/blood-codemap/$BUILD_ID",
+        ts: Grammar.open("typescript", false)?,
+        tsx: Grammar.open("tsx", true)?,
+        rust: Grammar.open("rust", false)?,
+        rescript: Grammar.open("rescript", false)?,
+        c: Grammar.open("c", false)?,
+        go: Grammar.open("go", false)?,
+        java: Grammar.open("java", false)?,
+    }
+    let out = std.bytes.Bytes.new()
+    let status: u8 = 0
+    // why nothing came out; only read when nothing did
+    let missing = ""
+    // unparsed files the answer may come from
+    let shaky: Vec<File> = []
+    let asked = ""
+    if cmd == "overview" {
+        let dir = if arg.is_empty() { prefix[0..0].clone() } else if arg.starts_with("$top/") { arg[top.len() + 1..arg.len()].clone() } else { std.path.normalize("$prefix$arg") }
+        let cache = "${engine.cache}/idx/${std.hash.xxh64(std.bytes.of_str(where[2]).view_of(), 0)}"
+        if !overview(engine, top, prefix, cache, dir, move files, mut out)? { missing = "no source file under $arg (overview takes a folder)" }
+    } else if cmd == "ask" {
+        // checked before the repo is read, so a dead server fails at once
+        let sock = socket_path(home)
+        let .Some(model) = model_of(sock) else {
+            std.sys.Stdio.eprintln("codemap: embedding server not reachable at $sock (set CODEMAP_EMBED_SOCK to a llama-server socket)")
+            return 3
+        }
+        let repo = load_repo(engine, top, prefix, "", listing(git_program())?)?
+        status = ask(repo, top, engine.cache, sock, model, arg, path, mut out)?
+        if status == 0 && out.len() == 0 { missing = nothing(repo, cmd, arg, path) }
+        shaky = unparsed(repo)
+    } else if cmd == "outline" {
+        let full = if arg.starts_with("$top/") { arg[top.len() + 1..arg.len()].clone() } else { std.path.normalize("$prefix$arg") }
+        if is_secret(full) {
+            std.sys.Stdio.eprintln("codemap: $arg: env file, not read (it may hold secrets)")
+            return 1
+        }
+        if !doc_of(full).is_empty() {
+            let listed: Vec<Rec> = []
+            for r in doc_records(top, full) {
+                if r.of.is_empty() { listed.push(r.clone()) }
+            }
+            outline([File { path: full.clone(), shown: full.clone(), recs: listed, bad: 0 }], mut out)
+            if out.len() == 0 {
+                std.sys.Stdio.eprintln("codemap: no sections in $arg")
+                return 1
+            }
+            std.sys.Stdio.write_out(scrub_all(out).view_of())?
+            return 0
+        }
+        let repo = load_repo(engine, top, prefix, full, move files)?
+        if repo.files.len() == 0 {
+            std.sys.Stdio.eprintln("codemap: $arg: not a source, text or config file of this repo")
+            return 1
+        }
+        outline(repo.files.view_of(), mut out)
+        if out.len() == 0 { missing = "no definitions in $arg" }
+        shaky = unparsed(repo)
+    } else if cmd == "search" {
+        let hidden = search(engine, top, prefix, arg, path, no_tests, mut shaky, mut out)?
+        if out.len() == 0 {
+            let known_path = path.is_empty() || (git(top, ["ls-files", "-z", "-c", "-o", "--exclude-standard"])?.split("\0").view_of().any { p => p.contains(path) })
+            let under = if path.is_empty() { "" } else { " in files matching $path" }
+            missing = if !known_path { "$path matches no file" } else if hidden > 0 { "only test matches ($hidden) for $arg$under; drop --no-tests" } else { "no match for $arg$under" }
+        }
+    } else {
+        // one hop from a known name: a C file not holding it cannot change the answer
+        let narrow = (cmd == "def" || cmd == "show" && !is_route(arg) || cmd == "callers" && depth == 1)
+        // one index per repository, shared by its worktrees
+        let index_dir = "${engine.cache}/idx/${std.hash.xxh64(std.bytes.of_str(where[2]).view_of(), 0)}"
+        let repo = open_repo(engine, top, prefix, index_dir, if narrow { arg.clone() } else { "" }, move files)?
+        let found: u64 = 1
+        if cmd == "routes" {
+            need_routes(mut repo, engine, top)
+            routes(repo, arg, mut out)
+            if out.len() == 0 { missing = if arg.is_empty() { "no routes found" } else { "no route matching $arg" } }
+        } else if cmd == "def" {
+            need(mut repo, engine, top, arg, true)
+            defs(repo, arg, path, mut out)
+        } else if cmd == "show" {
+            show(mut repo, engine, top, arg, path, mut out)?
+            if out.len() == 0 && !is_route(arg) { show_docs(top, prefix, arg, path, mut out)? }
+        } else if cmd == "callers" {
+            found = callers(mut repo, engine, top, arg, path, depth, no_tests, mut out)?
+        } else if cmd == "callees" {
+            found = callees(mut repo, engine, top, arg, path, mut out)?
+        } else {
+            let base = if arg.is_empty() { "HEAD" } else { arg.clone() }
+            impact(mut repo, engine, top, base, depth, no_tests, mut out)?
+            if out.len() == 0 { missing = "no changed symbols since $base" }
+        }
+        if missing.is_empty() && (out.len() == 0 || found == 0) {
+            need(mut repo, engine, top, arg, true)
+            missing = nothing(repo, cmd, arg, path)
+            if no_tests && cmd == "callers" {
+                let all_rows = std.bytes.Bytes.new()
+                if callers(mut repo, engine, top, arg, path, depth, false, mut all_rows)? > 0 { missing = "only test callers of $arg; drop --no-tests" }
+            }
+        }
+        // a definition or call of the name may hide in a file that did not parse
+        if cmd == "def" || cmd == "show" || cmd == "callers" || cmd == "callees" {
+            let parts = arg.split(".")
+            asked = parts[parts.len() - 1].clone()
+        }
+        // only the files printed or holding the name can matter: do not read the rest to find out
+        let holds = matching(repo, top, asked, false)
+        let text = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed => "" }
+        let all_bad = unparsed(repo)
+        for f in all_bad {
+            if text.contains(f.shown) || holds[repo.at.lookup(f.path) ?? 0] { shaky.push(File { path: f.path.clone(), shown: f.shown.clone(), recs: [], bad: f.bad }) }
+        }
+    }
+    let text = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed => "" }
+    let note = approximate(shaky.view_of(), top, asked, text)
+    if !note.is_empty() { std.sys.Stdio.eprintln(note) }
+    if !missing.is_empty() {
+        std.sys.Stdio.eprintln("codemap: $missing")
+        status = 1
+    }
+    std.sys.Stdio.write_out(scrub_all(out).view_of())?
+    status
+}

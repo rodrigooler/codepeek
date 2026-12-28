@@ -1,0 +1,523 @@
+namespace codemap
+
+// Line and word extractors for the languages without a grammar here: Python, shell, SQL, Makefile.
+// Comments and string contents are blanked first, so nothing below can be fooled by them.
+
+priv fn at(src: [u8], i: u64) -> u8 {
+    if i < src.len() { src[i] } else { 0 }
+}
+
+priv fn ident(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 128
+}
+
+/// Blanks `[from, to)`, newlines kept.
+priv fn blank(mut out: Vec<u8>, src: [u8], from: u64, to: u64) {
+    for i in from..std.num.min(to, src.len()) {
+        out.push(if src[i] == '\n' { src[i] } else { ' ' })
+    }
+}
+
+/// Offset past the quote closing the string whose body starts at `i`; `triple` needs three.
+priv fn string_end(src: [u8], i: u64, q: u8, triple: bool, escapes: bool) -> u64 {
+    let j = i
+    while j < src.len() {
+        if escapes && src[j] == '\\' { j += 2 } else if src[j] == q && !triple { return j + 1 } else if src[j] == q && at(src, j + 1) == q && at(src, j + 2) == q { return j + 3 } else { j += 1 }
+    }
+    src.len()
+}
+
+/// Whether the quote at `i` opens an f-string.
+priv fn formatted(src: [u8], i: u64) -> bool {
+    let a = if i > 0 { src[i - 1] } else { 0 }
+    let b = if i > 1 { src[i - 2] } else { 0 }
+    a == 'f' || a == 'F' || (a == 'r' || a == 'R') && (b == 'f' || b == 'F')
+}
+
+/// Blanks an f-string but its `{..}` fields, which are code.
+priv fn fields(mut out: Vec<u8>, src: [u8], from: u64, to: u64) {
+    let depth: u64 = 0
+    // the quote of a string inside a field
+    let q: u8 = 0
+    let i = from
+    while i < to && i < src.len() {
+        let c = src[i]
+        if depth == 0 && (c == '{' && at(src, i + 1) == '{') {
+            blank(mut out, src, i, i + 2)
+            i += 2
+            continue
+        }
+        if depth > 0 && q == 0 && (c == '\'' || c == '"') && i + 1 < to && at(src, i + 1) != '}' {
+            q = c
+            blank(mut out, src, i, i + 1)
+            i += 1
+            continue
+        }
+        if q != 0 {
+            if c == q { q = 0 }
+            blank(mut out, src, i, i + 1)
+            i += 1
+            continue
+        }
+        if c == '{' { depth += 1 }
+        if depth > 0 && c != '\'' && c != '"' { out.push(c) } else { blank(mut out, src, i, i + 1) }
+        if c == '}' && depth > 0 { depth -= 1 }
+        i += 1
+    }
+}
+
+/// The line of a here-document's end word: offset just past it.
+priv fn heredoc_end(src: [u8], from: u64, word: [u8]) -> u64 {
+    let i = from
+    while i < src.len() {
+        let j = i
+        while at(src, j) == '\t' { j += 1 }
+        let k: u64 = 0
+        while k < word.len() && at(src, j + k) == word[k] { k += 1 }
+        let done = k == word.len() && (j + k >= src.len() || src[j + k] == '\n')
+        while i < src.len() && src[i] != '\n' { i += 1 }
+        if done { return i }
+        i += 1
+    }
+    src.len()
+}
+
+/// The source with comments and strings blanked, same length. Shell keeps `$(..)` inside `".."`;
+/// SQL keeps dollar-quoted bodies as code, minus their `;`.
+priv fn mask(src: [u8], lang: str) -> Vec<u8> {
+    let py = lang == "py"
+    let sh = lang == "sh"
+    let sql = lang == "sql"
+    let out: Vec<u8> = []
+    let quoted = false
+    // open parens of each `$(` met inside a double quoted shell string
+    let subs: Vec<u64> = []
+    let doc: Vec<u8> = []
+    let docs: Vec<u8> = []
+    let tag = ""
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if quoted {
+            if c == '\\' {
+                blank(mut out, src, i, i + 2)
+                i += 2
+            } else if c == '"' {
+                out.push(c)
+                quoted = false
+                i += 1
+            } else if c == '$' && at(src, i + 1) == '(' {
+                out.push('$')
+                out.push('(')
+                subs.push(0)
+                quoted = false
+                i += 2
+            } else {
+                blank(mut out, src, i, i + 1)
+                i += 1
+            }
+            continue
+        }
+        let comment = if sql { c == '-' && at(src, i + 1) == '-' } else if sh { c == '#' && (i == 0 || src[i - 1] <= ' ' || src[i - 1] == ';') } else { c == '#' }
+        if comment {
+            let j = i
+            while j < src.len() && src[j] != '\n' { j += 1 }
+            blank(mut out, src, i, j)
+            i = j
+        } else if sql && c == '/' && at(src, i + 1) == '*' {
+            let j = i + 2
+            while j < src.len() && !(src[j] == '*' && at(src, j + 1) == '/') { j += 1 }
+            blank(mut out, src, i, j + 2)
+            i = j + 2
+        } else if sql && c == '$' {
+            let j = i + 1
+            while ident(at(src, j)) { j += 1 }
+            if at(src, j) == '$' && !(at(src, i + 1) >= '0' && at(src, i + 1) <= '9') {
+                let t = try { std.text.from_utf8_slice(src[i..j + 1])? } catch { std.Malformed => "" }
+                if tag == t { tag = "" } else if tag.is_empty() { tag = t }
+                blank(mut out, src, i, j + 1)
+                i = j + 1
+            } else {
+                out.push(c)
+                i += 1
+            }
+        } else if sql && c == ';' && !tag.is_empty() {
+            out.push(' ')
+            i += 1
+        } else if sh && c == '\\' {
+            out.push(c)
+            if i + 1 < src.len() { out.push(if src[i + 1] == '\n' { src[i + 1] } else { ' ' }) }
+            i += 2
+        } else if sh && c == '"' {
+            out.push(c)
+            quoted = true
+            i += 1
+        } else if sh && c == '<' && at(src, i + 1) == '<' && at(src, i + 2) != '<' && (i == 0 || src[i - 1] != '<') {
+            let j = i + 2
+            while at(src, j) == '-' || at(src, j) == ' ' || at(src, j) == '"' || at(src, j) == '\'' || at(src, j) == '\\' { j += 1 }
+            doc = []
+            // `1 << 2` is arithmetic, not a here-document
+            while ident(at(src, j)) && !(doc.len() == 0 && at(src, j) >= '0' && at(src, j) <= '9') {
+                doc.push(src[j])
+                j += 1
+            }
+            out.push(c)
+            out.push(c)
+            i += 2
+        } else if sh && c == '\n' && doc.len() > 0 {
+            out.push(c)
+            docs = std.mem.replace(mut doc, [])
+            let end = heredoc_end(src, i + 1, docs.view_of())
+            blank(mut out, src, i + 1, end)
+            i = end
+        } else if c == '\'' && (sh || py || sql) || c == '"' && py {
+            let triple = py && at(src, i + 1) == c && at(src, i + 2) == c
+            let body = i + if triple { 3 } else { 1 }
+            let end = string_end(src, body, c, triple, py)
+            if py && formatted(src, i) { fields(mut out, src, i, end) } else { blank(mut out, src, i, end) }
+            i = end
+        } else {
+            if subs.len() > 0 && c == '(' { subs[subs.len() - 1] += 1 }
+            if subs.len() > 0 && c == ')' {
+                if subs[subs.len() - 1] == 0 {
+                    let _ = subs.pop() catch { _ => 0 }
+                    quoted = true
+                } else {
+                    subs[subs.len() - 1] -= 1
+                }
+            }
+            out.push(c)
+            i += 1
+        }
+    }
+    out
+}
+
+priv struct Word {
+    text: str,
+    line: u64,
+    from: u64,
+    to: u64,
+}
+
+/// Runs of word bytes (`extra` are word bytes too) and each other non-blank byte on its own.
+priv fn words(src: [u8], extra: str) -> Vec<Word> fails { std.Malformed } {
+    let more = std.bytes.of_str(extra)
+    let out: Vec<Word> = []
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if c == '\n' { line += 1 }
+        if c <= ' ' {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < src.len() && (ident(src[j]) || more.contains(src[j])) { j += 1 }
+        if j == i { j = i + 1 }
+        out.push(Word { text: std.text.from_utf8_slice(src[i..j])?, line, from: i, to: j })
+        i = j
+    }
+    out
+}
+
+priv fn word_at(w: [Word], i: u64) -> str {
+    if i < w.len() { w[i].text.clone() } else { "" }
+}
+
+priv fn call(tag: str, line: u64, name: str, inside: str) -> Rec {
+    Rec { tag: tag.clone(), line, end: line, name: name.clone(), info: inside.clone(), of: "" }
+}
+
+priv fn def(line: u64, name: str, kind: str) -> Rec {
+    Rec { tag: "D", line, end: line, name: name.clone(), info: kind.clone(), of: "" }
+}
+
+priv struct Block {
+    rec: u64,
+    indent: u64,
+}
+
+priv fn py_keyword(w: str) -> bool {
+    let list: Vec<str> = ["if", "elif", "while", "for", "in", "and", "or", "not", "return", "with", "assert", "lambda", "yield", "await", "else", "is", "from", "import", "except", "raise", "del", "True", "False", "None", "def", "class"]
+    list.contains(w.clone())
+}
+
+/// Definitions by indentation; a call is a name before `(`; a name passed alone is a reference.
+priv fn python(src: [u8], m: [u8]) -> Extract fails { std.Malformed } {
+    let out = Extract { recs: [], bad_line: 0 }
+    let text = std.text.from_utf8_slice(m)?
+    let lines = text.split("\n")
+    let raw = std.text.from_utf8_slice(src)?.split("\n")
+    let open: Vec<Block> = []
+    let depth: u64 = 0
+    let continued = false
+    let last: u64 = 1
+    for n in 0..lines.len() {
+        let line: str = lines[n].clone()
+        let l = std.bytes.of_str(line)
+        let indent: u64 = 0
+        while indent < l.len() && (l[indent] == ' ' || l[indent] == '\t') { indent += 1 }
+        let w = words(l.view_of(), ".")?
+        if depth == 0 && !continued && w.len() > 0 {
+            while open.len() > 0 && indent <= open[open.len() - 1].indent {
+                out.recs[open[open.len() - 1].rec].end = last
+                let _ = open.pop() catch { _ => break }
+            }
+            let k: u64 = if w[0].text == "async" { 1 } else { 0 }
+            let head = word_at(w.view_of(), k)
+            if (head == "def" || head == "class") && k + 1 < w.len() {
+                let method = head == "def" && open.len() > 0 && out.recs[open[open.len() - 1].rec].info == "class"
+                open.push(Block { rec: out.recs.len(), indent })
+                out.recs.push(def(n + 1, w[k + 1].text, if method { "method" } else if head == "def" { "function" } else { "class" }))
+            }
+        }
+        let inside = "<top>"
+        if open.len() > 0 { inside = out.recs[open[open.len() - 1].rec].name.clone() }
+        let from_import = w.len() > 0 && (w[0].text == "import" || w[0].text == "from")
+        for i in 0..w.len() {
+            let t: str = w[i].text.clone()
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+            if from_import || !(ident(t.byte(0)) || t.starts_with(".") && t.len() > 1) || t.byte(0) >= '0' && t.byte(0) <= '9' { continue }
+            let prev = if i == 0 { "" } else { w[i - 1].text.clone() }
+            if prev == "def" || prev == "class" { continue }
+            let next = word_at(w.view_of(), i + 1)
+            let parts = t.split(".")
+            let last_part: str = parts[parts.len() - 1].clone()
+            if last_part.is_empty() || py_keyword(last_part) { continue }
+            // `x().save` leaves the word `.save`
+            let member = parts.len() > 1
+            let name: str = if t.starts_with(".") { last_part.clone() } else { t.clone() }
+            if next == "(" || prev == "@" {
+                out.recs.push(call(if member { "M" } else { "C" }, n + 1, name, inside))
+            } else if !member && (prev == "(" || prev == "," || prev == "=") && (next == ")" || next == ",") {
+                out.recs.push(call("R", n + 1, name, inside))
+            }
+        }
+        continued = line.ends_with("\\")
+        let body: str = raw[n].trim().clone()
+        if !body.is_empty() && !body.starts_with("#") { last = n + 1 }
+    }
+    for b in open { out.recs[b.rec].end = last }
+    // `self.x()` with `x` a method of this file is not ambiguous
+    let own = Set.new<str>()
+    for r in out.recs {
+        if r.tag == "D" && r.info == "method" { let _ = own.insert("self.${r.name}") }
+    }
+    for i in 0..out.recs.len() {
+        if out.recs[i].tag == "M" && own.contains(out.recs[i].name.clone()) { out.recs[i].tag = "S" }
+    }
+    out
+}
+
+priv fn sh_keyword(w: str) -> bool {
+    let list: Vec<str> = ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "return", "local", "export", "echo", "exit", "set", "shift", "read", "test", "true", "false", "cd", "printf", "source", "eval", "exec", "trap", "unset", "readonly", "declare", "break", "continue", "time", "coproc", "select"]
+    list.contains(w.clone())
+}
+
+/// `name() {` and `function name` define; the first word of every command calls.
+priv fn shell(m: [u8]) -> Extract fails { std.Malformed } {
+    let out = Extract { recs: [], bad_line: 0 }
+    let w = words(m, "-.:/+")?
+    // open definitions and the brace depth each was opened at
+    let open: Vec<Block> = []
+    let depth: u64 = 0
+    let command = true
+    let i: u64 = 0
+    while i < w.len() {
+        let t: str = w[i].text.clone()
+        let new_line = i == 0 || w[i - 1].line < w[i].line && w[i - 1].text != "\\"
+        if new_line { command = true }
+        let prev = if i == 0 || new_line { "" } else { w[i - 1].text.clone() }
+        let next = word_at(w.view_of(), i + 1)
+        let inside = "<top>"
+        if open.len() > 0 { inside = out.recs[open[open.len() - 1].rec].name.clone() }
+        let named = t == "function" && command && ident(word_at(w.view_of(), i + 1).byte(0))
+        if named || command && ident(t.byte(0)) && next == "(" && word_at(w.view_of(), i + 2) == ")" {
+            let k = if named { i + 1 } else { i }
+            open.push(Block { rec: out.recs.len(), indent: depth })
+            out.recs.push(def(w[k].line, w[k].text, "function"))
+            i = if word_at(w.view_of(), k + 1) == "(" { k + 3 } else { k + 1 }
+            command = true
+            continue
+        }
+        if t == "{" { depth += 1 }
+        if t == "}" {
+            if depth > 0 { depth -= 1 }
+            if open.len() > 0 && depth == open[open.len() - 1].indent {
+                out.recs[open[open.len() - 1].rec].end = w[i].line
+                let _ = open.pop() catch { _ => Block { rec: 0, indent: 0 } }
+            }
+        }
+        if prev == "trap" && ident(t.byte(0)) {
+            out.recs.push(call("R", w[i].line, t, inside))
+        }
+        if t == ";" || t == "&" || t == "|" || t == "(" || t == "{" || t == "}" || t == "!" || t == "`" || t == ")" || t == "then" || t == "do" || t == "else" || t == "elif" || t == "if" || t == "while" || t == "until" {
+            command = true
+        } else if command && next == "=" && i + 1 < w.len() && w[i + 1].from == w[i].to {
+            // `VAR=x cmd`: the value is not the command
+            i += 2
+            if i < w.len() && w[i].from == w[i - 1].to && w[i].text != "$$" && w[i].text != "(" { i += 1 }
+            continue
+        } else if command {
+            // a `case` pattern: `name)` or `a|b)` opening a line
+            let pattern = new_line && (next == ")" || next == "|" && word_at(w.view_of(), i + 3) == ")")
+            if ident(t.byte(0)) && !sh_keyword(t) && !pattern && !(t.byte(0) >= '0' && t.byte(0) <= '9') {
+                out.recs.push(call("C", w[i].line, t, inside))
+            }
+            command = false
+        }
+        i += 1
+    }
+    for b in open { out.recs[b.rec].end = if w.len() > 0 { w[w.len() - 1].line } else { 1 } }
+    out
+}
+
+priv fn sql_word(w: str) -> bool {
+    let list: Vec<str> = ["select", "from", "where", "join", "on", "and", "or", "not", "in", "exists", "values", "into", "insert", "update", "delete", "set", "as", "table", "only", "if", "then", "else", "end", "begin", "case", "when", "is", "null", "primary", "foreign", "key", "references", "unique", "check", "default", "constraint", "index", "using", "conflict", "do", "cascade", "restrict", "action", "returns", "return", "declare", "language", "create", "alter", "drop", "lateral", "any", "all", "some", "array", "row", "over", "filter", "within", "group", "order", "by", "having", "with", "union", "coalesce", "count", "sum", "min", "max", "now", "cast", "nullif", "greatest", "least", "varchar", "numeric", "decimal", "char", "timestamp", "interval", "raise", "perform", "execute", "function", "procedure", "trigger", "view", "type", "enum", "of", "to", "for", "each", "statement", "after", "before", "instead", "truncate", "grant", "revoke", "public", "between", "like", "ilike", "limit", "offset", "distinct", "returning", "new", "old", "no", "nothing", "generated", "always", "identity", "include", "partition", "range", "list", "hash"]
+    list.contains(lower(w))
+}
+
+/// The name written at word `i` without quotes, and the word after it.
+priv fn sql_name(w: [Word], i: u64) -> str {
+    let t: str = word_at(w, i).replace("\"", "").clone()
+    if t.is_empty() || !ident(t.byte(0)) || sql_word(t) { "" } else { t }
+}
+
+/// `CREATE <kind> name` defines; a name before `(` or after FROM, JOIN, INTO, UPDATE, REFERENCES, ON
+/// or TABLE is a use.
+// shortcut: names compare as written (SQL folds unquoted case), and CTE names count as uses
+priv fn sql(m: [u8]) -> Extract fails { std.Malformed } {
+    let out = Extract { recs: [], bad_line: 0 }
+    let w = words(m, ".\"")?
+    let current = std.u64.MAX
+    let depth: u64 = 0
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i < w.len() {
+        let t = lower(w[i].text)
+        if t == "(" { depth += 1 }
+        if t == ")" && depth > 0 { depth -= 1 }
+        if t == ";" && depth == 0 && current != std.u64.MAX {
+            out.recs[current].end = w[i].line
+            current = std.u64.MAX
+        }
+        if t == "create" {
+            let j = i + 1
+            let skip: Vec<str> = ["or", "replace", "global", "local", "temp", "temporary", "unlogged", "unique", "materialized", "recursive", "constraint", "foreign", "virtual", "external", "event"]
+            while j < w.len() && skip.contains(lower(w[j].text)) { j += 1 }
+            let kind = lower(word_at(w.view_of(), j))
+            let kinds: Vec<str> = ["table", "view", "function", "procedure", "trigger", "index", "type", "sequence"]
+            if kinds.contains(kind.clone()) {
+                j += 1
+                while lower(word_at(w.view_of(), j)) == "concurrently" || lower(word_at(w.view_of(), j)) == "if" || lower(word_at(w.view_of(), j)) == "not" || lower(word_at(w.view_of(), j)) == "exists" { j += 1 }
+                let name = sql_name(w.view_of(), j)
+                if !name.is_empty() {
+                    if current != std.u64.MAX { out.recs[current].end = w[i - 1].line }
+                    current = out.recs.len()
+                    out.recs.push(def(w[j].line, name, kind))
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        let k = i + 1
+        while lower(word_at(w.view_of(), k)) == "only" { k += 1 }
+        let name = ""
+        let at_line: u64 = 0
+        if t == "from" || t == "join" || t == "into" || t == "update" || t == "references" || t == "on" || t == "table" {
+            name = sql_name(w.view_of(), k)
+            if !name.is_empty() { at_line = w[k].line }
+        } else if word_at(w.view_of(), i + 1) == "(" {
+            name = sql_name(w.view_of(), i)
+            at_line = w[i].line
+        }
+        if !name.is_empty() && seen.insert("$at_line $name") {
+            let inside = "<top>"
+            if current != std.u64.MAX { inside = out.recs[current].name.clone() }
+            out.recs.push(call("C", at_line, name, inside))
+        }
+        i += 1
+    }
+    if current != std.u64.MAX && w.len() > 0 { out.recs[current].end = w[w.len() - 1].line }
+    out
+}
+
+/// Targets define, their prerequisites (and `$(MAKE) x` in the recipe) call.
+priv fn makefile(m: [u8]) -> Extract fails { std.Malformed } {
+    let out = Extract { recs: [], bad_line: 0 }
+    let lines = std.text.from_utf8_slice(m)?.split("\n")
+    // the records of the rule being read, and its first target
+    let rule: Vec<u64> = []
+    let inside = "<top>"
+    let defining = false
+    let prereqs = false
+    // a recipe line ending in `\` goes on, however the next one is indented
+    let recipe = false
+    for n in 0..lines.len() {
+        let line: str = lines[n].clone()
+        let body: str = line.trim().clone()
+        if defining {
+            if body.starts_with("endef") { defining = false }
+            continue
+        }
+        if (line.starts_with("\t") || recipe) && !prereqs {
+            recipe = line.ends_with("\\")
+            for r in rule { out.recs[r].end = n + 1 }
+            let w = body.replace("$$(MAKE)", "make").replace("$${MAKE}", "make").split(" ")
+            for i in 0..w.len() {
+                if w[i] != "make" && w[i] != "@make" && w[i] != "+make" && w[i] != "-make" { continue }
+                let j = i + 1
+                while j < w.len() && (w[j].starts_with("-") || w[j].contains("=") || w[j].is_empty()) {
+                    j += if w[j] == "-C" || w[j] == "-f" { 2 } else { 1 }
+                }
+                if j < w.len() && ident(w[j].byte(0)) { out.recs.push(call("C", n + 1, w[j], inside)) }
+            }
+            continue
+        }
+        if body.starts_with("define ") {
+            defining = true
+            continue
+        }
+        let list = ""
+        if prereqs {
+            list = body.clone()
+        } else {
+            if body.is_empty() || line.starts_with(" ") && !body.contains(":") { continue }
+            let head: str = body.split(";")[0].clone()
+            let parts = head.split(":")
+            // `X := y`, `X ?= a:b` and `ifeq ($$(a),b)` are not rules
+            if parts.len() < 2 || parts[0].contains("=") || parts[0].contains("(") && !parts[0].starts_with("$$") || parts[1].starts_with("=") {
+                if !body.starts_with("if") && !body.starts_with("else") && !body.starts_with("endif") { rule = [] }
+                continue
+            }
+            rule = []
+            inside = "<top>"
+            for t in parts[0].split(" ") {
+                if t.is_empty() || t.contains("%") || t.contains("$$") || t.starts_with(".") { continue }
+                if rule.len() == 0 { inside = t.clone() }
+                rule.push(out.recs.len())
+                out.recs.push(def(n + 1, t, "target"))
+            }
+            // `.PHONY: a b` names targets, it does not depend on them
+            if parts[0].starts_with(".") { continue }
+            list = head[parts[0].len() + 1..head.len()].clone()
+        }
+        for t in list.split(" ") {
+            if t.is_empty() || t == "\\" || t == "|" || t.contains("%") || t.contains("$$") || t.contains("=") || t.starts_with(":") { continue }
+            out.recs.push(call("C", n + 1, t, inside))
+        }
+        prereqs = line.ends_with("\\")
+    }
+    out
+}
+
+pub fn line_scan(src: [u8], lang: str) -> Extract fails { std.Malformed } {
+    let m = mask(src, lang)
+    if lang == "py" { return python(src, m.view_of())? }
+    if lang == "sh" { return shell(m.view_of())? }
+    if lang == "sql" { return sql(m.view_of())? }
+    makefile(m.view_of())?
+}

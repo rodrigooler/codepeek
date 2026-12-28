@@ -1,0 +1,962 @@
+namespace codemap
+
+pub fn matches(name: str, want: str) -> bool {
+    name == want || name.ends_with(".$want")
+}
+
+fn span(r: Rec) -> str {
+    if r.line == r.end { "${r.line}" } else { "${r.line}-${r.end}" }
+}
+
+pub fn defs(repo: Repo, name: str, path: str, mut out: std.bytes.Bytes) {
+    for f in repo.files {
+        if !f.path.contains(path) { continue }
+        for r in f.recs {
+            if r.tag == "D" && matches(r.name, name) { out.push_str("${f.shown}:${span(r)} ${r.info} ${r.name}\n") }
+        }
+    }
+}
+
+pub fn outline(files: [File], mut out: std.bytes.Bytes) {
+    for f in files {
+        let rows: Vec<Rec> = []
+        for r in f.recs {
+            if r.tag == "D" && !r.of.contains("@cb") { rows.push(r.clone()) }
+        }
+        // outermost first on a shared line, so children print under it
+        rows.sort_by { a, b => if a.line == b.line { b.end.cmp(a.end) } else { a.line.cmp(b.line) } }
+        let open: Vec<u64> = []
+        for r in rows {
+            while open.len() > 0 && r.line > open[open.len() - 1] { let _ = open.pop() catch { _ => 0 } }
+            for _ in 0..open.len() { out.push_str(" ") }
+            out.push_str("${span(r)} ${r.info} ${r.name}\n")
+            open.push(r.end)
+        }
+    }
+}
+
+/// Prints lines `from..=to` of a file under `title`, inside the 300-line budget of one run.
+priv fn print_span(top: str, f: File, from: u64, to: u64, title: str, mut printed: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } {
+    let span = if from == to { "$from" } else { "$from-$to" }
+    out.push_str("== ${f.shown}:$span $title\n")
+    // bounded: past the budget only the headers are listed, narrow with PATH
+    if printed >= 300 { return }
+    let text = try { std.sys.Fs.read_text("$top/${f.path}")? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("codemap: ${f.path}: cannot read: $kind")
+            return
+        },
+        std.Malformed => { return },
+    }
+    let lines = redacted(f.path, text.lines().view_of())
+    for n in from - 1..to {
+        if n >= lines.len() || printed >= 300 {
+            out.push_str("... cut at line $n\n")
+            break
+        }
+        out.push_str("${lines[n]}\n")
+        printed += 1
+    }
+}
+
+/// Sections of text and config files called `name`, for a name no code definition has.
+pub fn show_docs(top: str, prefix: str, name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let parts = name.split(".")
+    let word: str = parts[parts.len() - 1].clone()
+    // only a file holding the last part can have the section; exit 1 is "none does"
+    let found = try { git(top, ["grep", "-z", "-l", "-I", "--untracked", "-F", "-e", word.clone()])? } catch {
+        std.sys.Nonzero { .. } => "",
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path: path.clone(), kind: kind.clone() } },
+    }
+    let printed: u64 = 0
+    for p in found.split("\0") {
+        if p.is_empty() || !p.contains(path) || doc_of(p).is_empty() { continue }
+        let f = File { path: p.clone(), shown: relative(prefix, p), recs: [], bad: 0 }
+        for r in doc_records(top, p) {
+            if matches(r.name, name) { print_span(top, f, r.line, r.end, "${r.info} ${r.name}", mut printed, mut out) }
+        }
+    }
+}
+
+/// `POST /x`, as `routes` prints it.
+pub fn is_route(name: str) -> bool {
+    let p = name.split(" ")
+    let verbs: Vec<str> = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "ALL", "ANY", "WS"]
+    p.len() == 2 && p[1].starts_with("/") && verbs.contains(p[0].clone())
+}
+
+/// The file whose definition of `name` file `i` means, when that is not a guess.
+priv fn home_from(repo: Repo, i: u64, name: str) -> Option<u64> {
+    if defines(repo.files[i], name) { return .Some(i) }
+    if follow(repo, i, name, name, 0) is .Some(j) { return .Some(j) }
+    let homes = homes_of(repo, name)
+    if homes.len() == 1 { .Some(homes[0]) } else { .None }
+}
+
+pub fn show(mut repo: Repo, e: Engine, top: str, name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let printed: u64 = 0
+    if is_route(name) {
+        need_routes(mut repo, e, top)
+        for x in route_list(repo) {
+            if x.key != name || !repo.files[x.file].path.contains(path) { continue }
+            print_span(top, repo.files[x.file], x.line, x.end, "route $name  ${x.handler}", mut printed, mut out)
+            let parts = x.handler.split(".")
+            let h: str = parts[parts.len() - 1].clone()
+            if h == "<inline>" { continue }
+            need(mut repo, e, top, h, true)
+            if home_from(repo, x.file, h) is .Some(j) {
+                for r in repo.files[j].recs {
+                    // a definition inside the registration was just printed
+                    if r.tag != "D" || !matches(r.name, h) || j == x.file && r.line >= x.line && r.end <= x.end { continue }
+                    print_span(top, repo.files[j], r.line, r.end, "${r.info} ${r.name}", mut printed, mut out)
+                }
+            }
+        }
+        return
+    }
+    need(mut repo, e, top, name, true)
+    for f in repo.files {
+        if !f.path.contains(path) { continue }
+        for r in f.recs {
+            if r.tag == "D" && matches(r.name, name) { print_span(top, f, r.line, r.end, "${r.info} ${r.name}", mut printed, mut out) }
+        }
+    }
+}
+
+priv struct Reach {
+    file: u64,
+    line: u64,
+    inside: str,
+    // the definition this call reaches, as an index into the candidates; `.None` when unsure
+    to: Option<u64>,
+    ref: bool,
+}
+
+pub fn family(path: str) -> str {
+    let lang = language_of(path)
+    if lang == "tsx" || lang == "js" { "ts" } else { lang }
+}
+
+/// The module or type a written path goes through: `a.B.run` gives `B`.
+priv fn qualifier(written: str) -> str {
+    let parts = written.split(".")
+    if parts.len() < 2 { return "" }
+    let q: str = parts[parts.len() - 2].clone()
+    if q == "Self" || q == "self" || q == "super" || q == "crate" { "" } else { q }
+}
+
+/// The candidate whose file is the module `q`, or else declares it.
+priv fn named(repo: Repo, homes: [u64], q: str) -> Option<u64> {
+    for h in homes {
+        let path = repo.files[h].path.clone()
+        for ext in [".rs", ".res", ".resi", "/mod.rs"] {
+            if path == "$q$ext" || path.ends_with("/$q$ext") { return .Some(h) }
+        }
+    }
+    for h in homes {
+        if defines(repo.files[h], q) { return .Some(h) }
+    }
+    .None
+}
+
+/// One definition a call of a name could reach.
+priv struct Def {
+    file: u64,
+    line: u64,
+    end: u64,
+    kind: str,
+    // the flags of its record
+    member: bool,
+    callback: bool,
+    // lines a local function is visible on; 0 when not local
+    from: u64,
+    to: u64,
+    owners: Vec<str>,
+}
+
+/// Every definition of one name in one language, and the interfaces that declare it.
+priv struct Lookup {
+    name: str,
+    defs: Vec<Def>,
+    contracts: Vec<str>,
+}
+
+priv fn def_of(file: u64, r: Rec) -> Def {
+    let d = Def { file, line: r.line, end: r.end, kind: r.info.clone(), member: false, callback: false, from: 0, to: 0, owners: [] }
+    for t in r.of.split(" ") {
+        if t == "@m" { d.member = true } else if t == "@cb" { d.callback = true } else if t.starts_with("@in:") {
+            let rest: str = t[4..t.len()].clone()
+            let span = rest.split("-")
+            if span.len() == 2 {
+                d.from = std.num.parse_u64(span[0]) catch { _ => 0 }
+                d.to = std.num.parse_u64(span[1]) catch { _ => 0 }
+            }
+        } else if !t.is_empty() && !t.starts_with("@") { d.owners.push(t.clone()) }
+    }
+    d
+}
+
+priv fn type_kind(kind: str) -> bool {
+    kind == "type" || kind == "interface" || kind == "struct" || kind == "trait" || kind == "union"
+}
+
+priv fn lookup_defs(repo: Repo, name: str, lang: str) -> Lookup {
+    let out = Lookup { name: name.clone(), defs: [], contracts: [] }
+    let signatures: Vec<Def> = []
+    for i in 0..repo.files.len() {
+        if family(repo.files[i].path) != lang { continue }
+        let path = repo.files[i].path.clone()
+        // a ReScript interface and its implementation are one definition
+        if path.ends_with(".resi") && repo.at.lookup(path[0..path.len() - 1]) is .Some(j) {
+            if defines(repo.files[j], name) { continue }
+        }
+        for r in repo.files[i].recs {
+            if r.tag == "F" && r.name == name {
+                if !out.contracts.contains(r.of.clone()) { out.contracts.push(r.of.clone()) }
+            }
+            if r.tag != "D" || !matches(r.name, name) { continue }
+            if r.of.starts_with("@sig") {
+                for t in r.of.split(" ") {
+                    if !t.starts_with("@") && !out.contracts.contains(t.clone()) { out.contracts.push(t.clone()) }
+                }
+                signatures.push(def_of(i, r))
+            } else {
+                out.defs.push(def_of(i, r))
+            }
+        }
+    }
+    // shortcut: one SQL object redefined by later migrations is one definition, the last by path
+    if lang == "sql" && out.defs.len() > 1 { out.defs = [out.defs[out.defs.len() - 1].clone()] }
+    // a signature is the definition only when nothing implements it
+    if out.defs.len() == 0 { out.defs = signatures }
+    out
+}
+
+/// Names that every collection, promise, logger or client has: a call of one on an unknown receiver
+/// says nothing about this repo's function of that name.
+pub fn builtin_member(name: str) -> bool {
+    let list: Vec<str> = ["get", "set", "has", "delete", "add", "push", "pop", "map", "filter", "reduce", "forEach", "find", "some", "every", "includes", "join", "split", "slice", "splice", "sort", "then", "catch", "finally", "toString", "valueOf", "call", "apply", "bind", "keys", "values", "entries", "replace", "match", "test", "exec", "parse", "stringify", "log", "warn", "error", "info", "debug", "emit", "on", "off", "once", "open", "close", "send", "write", "read", "end", "start", "stop", "json", "text", "update", "insert", "select", "from", "where", "limit", "values", "create", "remove", "clear", "next", "trim", "indexOf", "concat", "flat", "flatMap", "at", "format", "resolve", "reject", "all", "run", "count", "reset", "toJSON", "isArray", "assign", "min", "max", "verify", "sign", "connect", "save", "load", "register", "use", "handle", "init", "clone", "fetch"]
+    list.contains(name.clone())
+}
+
+/// Where a call goes: the definitions it reaches, else whether it stays a candidate.
+priv struct Placed {
+    to: Vec<u64>,
+    open: bool,
+    // reached on the name alone
+    guess: bool,
+}
+
+priv fn to_one(k: u64) -> Placed { Placed { to: [k], open: false, guess: false } }
+priv fn unsure() -> Placed { Placed { to: [], open: true, guess: false } }
+priv fn elsewhere() -> Placed { Placed { to: [], open: false, guess: false } }
+
+priv fn in_file(n: Lookup, file: u64, top_only: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..n.defs.len() {
+        if n.defs[k].file == file && !(top_only && n.defs[k].member) { out.push(k) }
+    }
+    out
+}
+
+/// Whether file `from` imports file `to`, directly or through re-exports.
+priv fn imports_of(repo: Repo, from: u64, to: u64, hops: u64) -> bool {
+    if from == to { return true }
+    for r in repo.files[from].recs {
+        if r.tag != "I" { continue }
+        if imported(repo, from, r.name) is .Some(t) {
+            if t.file == to || hops < 1 && imports_of(repo, t.file, to, hops + 1) { return true }
+        }
+    }
+    false
+}
+
+/// A member call: by the receiver's name or type, then by the interfaces that declare the name.
+priv fn member_call(repo: Repo, i: u64, n: Lookup, r: Rec) -> Placed {
+    if r.of == "lib" { return elsewhere() }
+    let types: Vec<str> = []
+    let recv = ""
+    for t in r.of.split(" ") {
+        if t.starts_with("c:") {
+            let from: str = t[2..t.len()].clone()
+            if outside(repo, i, from) { return elsewhere() }
+        } else if t.starts_with("v:") { recv = t[2..t.len()].clone() } else if !t.is_empty() { types.push(t.clone()) }
+    }
+    let names: Vec<str> = []
+    for t in types { names.push(t.clone()) }
+    // the file whose same-named variable the receiver can be
+    let home = i
+    if !recv.is_empty() {
+        if imported(repo, i, recv) is .Some(t) {
+            if t.name == "*" {
+                let top = in_file(n, t.file, true)
+                if top.len() == 1 { return to_one(top[0]) }
+                home = t.file
+                names.push(recv.clone())
+            } else {
+                home = t.file
+                names.push(t.name.clone())
+            }
+        } else if outside(repo, i, recv) {
+            return elsewhere()
+        } else {
+            names.push(recv.clone())
+        }
+    }
+    let hit: Vec<u64> = []
+    for k in 0..n.defs.len() {
+        let d = n.defs[k]
+        let fits = d.owners.view_of().any { o =>
+            names.contains(o.clone()) && (types.contains(o.clone()) || o.byte(0) >= 'A' && o.byte(0) <= 'Z' || d.file == home)
+        }
+        if fits { hit.push(k) }
+    }
+    if hit.len() > 0 {
+        // several unrelated objects under one variable name: the one in the receiver's file
+        let near: Vec<u64> = []
+        for k in hit {
+            if n.defs[k].file == home { near.push(k) }
+        }
+        return Placed { to: if near.len() > 0 { near } else { hit }, open: false, guess: false }
+    }
+    let typed_contract = types.view_of().any { t => n.contracts.contains(t.clone()) }
+    if types.len() == 0 && !builtin_member(n.name) || typed_contract {
+        let impls: Vec<u64> = []
+        for k in 0..n.defs.len() {
+            if (n.defs[k].owners.view_of().any { o => n.contracts.contains(o.clone()) }) { impls.push(k) }
+        }
+        if impls.len() > 0 { return Placed { to: impls, open: false, guess: false } }
+    }
+    // a typed receiver and no typed implementation: the object literals handed to the module it is in
+    if typed_contract {
+        let handed: Vec<u64> = []
+        for k in 0..n.defs.len() {
+            let d = n.defs[k]
+            if d.member && d.owners.len() == 0 && imports_of(repo, d.file, i, 0) { handed.push(k) }
+        }
+        if handed.len() > 0 { return Placed { to: handed, open: false, guess: false } }
+    }
+    if n.defs.len() == 1 && types.len() == 0 && !builtin_member(n.name) {
+        let d = n.defs[0]
+        // a plain function is not a member of anything, and a callback is only reached through its type
+        if (d.member && !d.callback) || d.kind == "function" && d.from == 0 { return Placed { to: [0], open: false, guess: true } }
+    }
+    unsure()
+}
+
+/// A bare call or a value passed by name.
+priv fn bare_call(repo: Repo, i: u64, n: Lookup, r: Rec) -> Placed {
+    let parts = r.name.split(".")
+    let local: str = parts[parts.len() - 1].clone()
+    // `const { x } = obj` makes a member callable by its bare name
+    let destructured = r.of == "d"
+    if imported(repo, i, local) is .Some(t) {
+        let there = in_file(n, t.file, !destructured)
+        if there.len() > 0 { return Placed { to: there, open: false, guess: false } }
+    } else if outside(repo, i, local) {
+        return elsewhere()
+    }
+    let here: Vec<u64> = []
+    let size: u64 = std.u64.MAX
+    for k in in_file(n, i, !destructured) {
+        let d = n.defs[k]
+        if d.from > 0 && !(d.from <= r.line && r.line <= d.to) { continue }
+        let span = if d.from > 0 { d.to - d.from } else { std.u64.MAX - 1 }
+        if span < size {
+            size = span
+            here = []
+        }
+        if span == size { here.push(k) }
+    }
+    if here.len() > 0 { return to_one(here[0]) }
+    if follow(repo, i, r.name, n.name, 0) is .Some(j) {
+        let there = in_file(n, j, false)
+        if there.len() > 0 { return to_one(there[0]) }
+    }
+    let wide: Vec<u64> = []
+    for k in 0..n.defs.len() {
+        if (destructured && imports_of(repo, i, n.defs[k].file, 0) || !n.defs[k].member && n.defs[k].from == 0) && !type_kind(n.defs[k].kind) { wide.push(k) }
+    }
+    if wide.len() == 1 { return Placed { to: wide, open: false, guess: false } }
+    // a destructured member whose source cannot be told stays a candidate
+    if wide.len() == 0 && !(destructured && n.defs.view_of().any { d => d.member }) { elsewhere() } else { unsure() }
+}
+
+priv fn folder(path: str) -> str {
+    let parts = path.split("/")
+    std.text.join(parts.slice(0, parts.len() - 1), "/")
+}
+
+priv fn same_dir(repo: Repo, files: [u64], i: u64) -> Option<u64> {
+    let dir = folder(repo.files[i].path)
+    for f in files {
+        if folder(repo.files[f].path) == dir { return .Some(f) }
+    }
+    .None
+}
+
+/// The definitions of `n.name` that record `r` of file `i` reaches.
+priv fn place(repo: Repo, i: u64, lang: str, n: Lookup, r: Rec) -> Placed {
+    if n.defs.len() == 0 { return unsure() }
+    if lang == "ts" {
+        return if r.tag == "M" || r.tag == "S" { member_call(repo, i, n, r) } else { bare_call(repo, i, n, r) }
+    }
+    // the other languages: by module qualifier, file and imports
+    let files: Vec<u64> = []
+    for d in n.defs {
+        if !files.contains(d.file) { files.push(d.file) }
+    }
+    let module = if lang == "rust" || lang == "rescript" { qualifier(r.name) } else { "" }
+    let file: Option<u64> = if !module.is_empty() {
+        named(repo, files.view_of(), module)
+    } else if r.tag == "S" {
+        // the extractor saw the method in this file's enclosing class or impl
+        .Some(i)
+    } else if files.len() == 1 {
+        .Some(files[0])
+    } else if r.tag == "M" {
+        .None
+    } else if defines(repo.files[i], n.name) {
+        .Some(i)
+    } else if lang == "go" {
+        // a bare name in Go is the package's: the same directory
+        same_dir(repo, files.view_of(), i)
+    } else {
+        follow(repo, i, r.name, n.name, 0)
+    }
+    let .Some(h) = file else { return unsure() }
+    let there = in_file(n, h, false)
+    if there.len() == 0 { unsure() } else { to_one(there[0]) }
+}
+
+priv fn callable(n: Lookup) -> bool {
+    n.defs.view_of().any { d => d.kind == "function" || d.kind == "fn" || d.kind == "method" || d.kind == "let" }
+}
+
+/// Call sites of `name` against the definitions of each language.
+priv fn sites(repo: Repo, n: Lookup, lang: str, mut out: Vec<Reach>, mut seen: Set<str>) {
+    for i in 0..repo.files.len() {
+        // a call cannot reach a definition in another language
+        if family(repo.files[i].path) != lang { continue }
+        let aliases = Set.new<str>()
+        for r in repo.files[i].recs {
+            if r.tag == "I" && r.name != n.name && r.info.starts_with("${n.name} ") { let _ = aliases.insert(r.name.clone()) }
+        }
+        for r in repo.files[i].recs {
+            let ref = r.tag == "R"
+            if (r.tag != "C" && r.tag != "M" && r.tag != "S" && !ref) || !(matches(r.name, n.name) || r.tag != "M" && r.tag != "S" && aliases.contains(r.name)) { continue }
+            // only functions are tracked as values
+            if ref && !callable(n) { continue }
+            let p = place(repo, i, lang, n, r)
+            for k in p.to {
+                if seen.insert("$i:${r.line}:${r.info}:$k") { out.push(Reach { file: i, line: r.line, inside: r.info.clone(), to: .Some(k), ref }) }
+            }
+            // an unplaced reference is more likely a local of the same name than a use of one of them
+            if p.open && !ref && seen.insert("$i:${r.line}:${r.info}:?") { out.push(Reach { file: i, line: r.line, inside: r.info.clone(), to: .None, ref }) }
+        }
+    }
+}
+
+priv fn homes_of(repo: Repo, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..repo.files.len() {
+        let path = repo.files[i].path.clone()
+        // a ReScript interface and its implementation are one definition
+        if path.ends_with(".resi") && repo.at.lookup(path[0..path.len() - 1]) is .Some(j) {
+            if defines(repo.files[j], name) { continue }
+        }
+        if defines(repo.files[i], name) { out.push(i) }
+    }
+    out
+}
+
+/// The definitions of `name` in every language that has one; a name defined nowhere still has calls.
+priv fn languages_of(repo: Repo, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in homes_of(repo, name) {
+        let lang = family(repo.files[i].path)
+        if !out.contains(lang.clone()) { out.push(lang) }
+    }
+    if out.len() == 0 {
+        for f in repo.files {
+            let lang = family(f.path)
+            if !out.contains(lang.clone()) && (f.recs.view_of().any { r => (r.tag == "C" || r.tag == "M") && matches(r.name, name) }) { out.push(lang) }
+        }
+    }
+    out
+}
+
+priv struct Target {
+    name: str,
+    // file and line of the one definition asked about; line 0 asks for all of them
+    file: u64,
+    line: u64,
+}
+
+/// Rows of one answer, test files kept apart so they do not drown the rest.
+priv struct Rows {
+    code: Vec<str>,
+    tests: Vec<str>,
+    // the file of each test row
+    test_files: Vec<str>,
+}
+
+priv fn rows_new() -> Rows { Rows { code: [], tests: [], test_files: [] } }
+
+priv fn add(mut to: Rows, f: File, move row: str) {
+    if is_test(f.path) {
+        to.test_files.push(f.shown.clone())
+        to.tests.push(row)
+    } else {
+        to.code.push(row)
+    }
+}
+
+priv struct Walk {
+    calls: Rows,
+    // calls of an ambiguous name, listed apart and never followed
+    open: Rows,
+}
+
+/// Loads what `route_list` reads: route records, Next.js route files and the routers mounted by name.
+pub fn need_routes(mut repo: Repo, e: Engine, top: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let want = matching(repo, top, ROUTES, false)
+    for i in 0..repo.files.len() {
+        if next_path(repo.files[i].path).is_some() { want[i] = true }
+    }
+    load_files(mut repo, e, top, want.view_of())
+    let children: Vec<str> = []
+    let seen = Set.new<str>()
+    for f in repo.files {
+        if !f.path.ends_with(".rs") { continue }
+        for r in f.recs {
+            if r.tag != "U" { continue }
+            let child: str = r.info.split(" ")[0].clone()
+            if seen.insert(child.clone()) { children.push(child) }
+        }
+    }
+    for child in children { need(mut repo, e, top, child, true) }
+}
+
+/// Breadth first: the callers of `first`, then the callers of those, `depth` levels.
+priv fn walk(mut repo: Repo, e: Engine, top: str, move first: Vec<Target>, depth: u64, no_tests: bool, mut seen: Set<str>) -> Walk needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let got = Walk { calls: rows_new(), open: rows_new() }
+    // one row per call line, however many paths reach it
+    let placed = Set.new<str>()
+    let unplaced = Set.new<str>()
+    let frontier = move first
+    for hop in 1..=depth {
+        let next: Vec<Target> = []
+        for t in move frontier {
+            need(mut repo, e, top, t.name, false)
+            for lang in languages_of(repo, t.name) {
+                let n = lookup_defs(repo, t.name, lang)
+                // a definition asked about has one language
+                if t.line > 0 && !(n.defs.view_of().any { d => d.file == t.file }) { continue }
+                let found: Vec<Reach> = []
+                let dedup = Set.new<str>()
+                sites(repo, n, lang, mut found, mut dedup)
+                for s in found {
+                    if no_tests && is_test(repo.files[s.file].path) { continue }
+                    let tail: str = if hop == 1 { "" } else { " > ${t.name}" }
+                    let mark = if hop == 1 { "" } else { "[$hop] " }
+                    let by_ref = if s.ref { " ref" } else { "" }
+                    let row = "$mark${repo.files[s.file].shown}:${s.line} ${s.inside}$tail$by_ref\n"
+                    if s.to is .Some(k) {
+                        if t.line > 0 && (n.defs[k].file != t.file || n.defs[k].line != t.line) { continue }
+                        if placed.insert("${s.file}:${s.line}") { add(mut got.calls, repo.files[s.file], row) }
+                        if s.inside == "<top>" { continue }
+                        // the definition the call sits in is the next one to ask about
+                        let at: u64 = 0
+                        for r in repo.files[s.file].recs {
+                            if r.tag == "D" && r.name == s.inside && r.line <= s.line && s.line <= r.end { at = r.line }
+                        }
+                        if seen.insert("${s.file}:${s.inside}:$at") { next.push(Target { name: s.inside.clone(), file: s.file, line: at }) }
+                    } else if unplaced.insert("${s.file}:${s.line}") {
+                        add(mut got.open, repo.files[s.file], row)
+                    }
+                }
+            }
+        }
+        if next.len() == 0 { break }
+        frontier = move next
+    }
+    got
+}
+
+priv fn capped(rows: [str], cap: u64, mut out: std.bytes.Bytes) {
+    for i in 0..rows.len() {
+        if i == cap {
+            out.push_str("... +${rows.len() - cap} more\n")
+            break
+        }
+        out.push_str(rows[i])
+    }
+}
+
+/// `a.test.ts (3), b.test.ts (1)`, for rows that arrive grouped or not.
+pub fn tally(files: [str]) -> str {
+    let by = Map.new<str, u64>()
+    for f in files { by.insert(f.clone(), (by.lookup(f) ?? 0) + 1) }
+    let parts: Vec<str> = []
+    for f in by.keys_view() {
+        if parts.len() == 8 {
+            parts.push("+${by.len() - 8} files")
+            break
+        }
+        parts.push("$f (${by.lookup(f) ?? 0})")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Test rows are one summary line under the code rows; alone, they are the answer and are listed.
+priv fn emit(rows: Rows, cap: u64, indent: str, mut out: std.bytes.Bytes) {
+    let alone = rows.code.len() == 0
+    let lines: Vec<str> = []
+    for r in (if alone { rows.tests.view_of() } else { rows.code.view_of() }) { lines.push("$indent$r") }
+    capped(lines.view_of(), cap, mut out)
+    if !alone && rows.tests.len() > 0 { out.push_str("${indent}tests (${rows.tests.len()}): ${tally(rows.test_files.view_of())}\n") }
+}
+
+priv fn total(rows: Rows) -> u64 { rows.code.len() + rows.tests.len() }
+
+/// `PATH` as `file:line` picks one of the definitions a file holds.
+priv fn picks(repo: Repo, d: Def, path: str) -> bool {
+    let shown = repo.files[d.file].path.clone()
+    if shown.contains(path) { return true }
+    let parts = path.split(":")
+    parts.len() == 2 && shown.contains(parts[0].clone()) && parts[1] == "${d.line}"
+}
+
+/// Returns how many call sites were found.
+pub fn callers(mut repo: Repo, e: Engine, top: str, name: str, path: str, depth: u64, no_tests: bool, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    need(mut repo, e, top, name, false)
+    let all: Vec<Def> = []
+    for lang in languages_of(repo, name) {
+        for d in lookup_defs(repo, name, lang).defs {
+            // types and overload signatures of one file are one thing to call
+            if !type_kind(d.kind) { all.push(d.clone()) }
+        }
+    }
+    let targets: Vec<Def> = []
+    for d in all {
+        if picks(repo, d, path) { targets.push(d.clone()) }
+    }
+    let seen = Set.new<str>()
+    // nothing to tell apart; PATH only has to match the one definition
+    if all.len() > 0 && targets.len() == 0 && !path.is_empty() { return 0 }
+    let found: u64 = 0
+    let open = rows_new()
+    if all.len() < 2 {
+        let got = walk(mut repo, e, top, [Target { name: name.clone(), file: 0, line: 0 }], depth, no_tests, mut seen)?
+        emit(got.calls, 200, "", mut out)
+        found = total(got.calls)
+        open = Rows { code: got.open.code.clone(), tests: got.open.tests.clone(), test_files: got.open.test_files.clone() }
+    } else {
+        for d in targets {
+            let got = walk(mut repo, e, top, [Target { name: name.clone(), file: d.file, line: d.line }], depth, no_tests, mut seen)?
+            found += total(got.calls)
+            // the line only when the file holds several definitions of the name
+            let several = all.view_of().any { o => o.file == d.file && o.line != d.line }
+            let line = if several { ":${d.line}" } else { "" }
+            out.push_str("== ${repo.files[d.file].shown}$line (${total(got.calls)})\n")
+            emit(got.calls, 200, "", mut out)
+            // the direct ambiguous calls are the same for every definition
+            if total(open) == 0 { open = Rows { code: got.open.code.clone(), tests: got.open.tests.clone(), test_files: got.open.test_files.clone() } }
+        }
+    }
+    // with no definition there is nothing to be ambiguous about: the rows are the calls of the name
+    if total(open) > 0 && all.len() == 0 {
+        emit(open, 50, "", mut out)
+    } else if total(open) > 0 {
+        out.push_str("== ambiguous: member call or unresolved import (${total(open)})\n")
+        emit(open, 50, "", mut out)
+        if found == 0 { std.sys.Stdio.eprintln("codemap: unsure: no resolved caller of $name; ${total(open)} ambiguous call sites listed") }
+    }
+    found + total(open)
+}
+
+/// A name imported from outside the repo is that library's, whatever the repo calls its own.
+priv fn outside(repo: Repo, i: u64, local: str) -> bool {
+    repo.files[i].recs.view_of().any { r => r.tag == "I" && r.name == local } && imported(repo, i, local).is_none()
+}
+
+/// The name a call record asks for: its last part, or what it was imported as.
+priv fn asks_for(repo: Repo, i: u64, r: Rec) -> str {
+    let parts = r.name.split(".")
+    let name: str = parts[parts.len() - 1].clone()
+    if r.tag == "C" || r.tag == "R" {
+        if imported(repo, i, r.name) is .Some(t) {
+            if t.name != "*" { return t.name.clone() }
+        }
+    }
+    name
+}
+
+/// Loads the definitions of everything the lines `from..=to` of file `i` call.
+priv fn need_called(mut repo: Repo, e: Engine, top: str, i: u64, from: u64, to: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for r in repo.files[i].recs {
+        if (r.tag != "C" && r.tag != "M" && r.tag != "S" && r.tag != "R") || r.line < from || r.line > to { continue }
+        let name = asks_for(repo, i, r)
+        if seen.insert(name.clone()) { names.push(name) }
+    }
+    let want = Vec.filled<bool>(repo.files.len(), false)
+    for name in names {
+        let hit = matching(repo, top, name, true)
+        for j in 0..hit.len() {
+            if hit[j] { want[j] = true }
+        }
+    }
+    load_files(mut repo, e, top, want.view_of())
+}
+
+/// What the lines `from..=to` of file `i` call.
+priv fn calls_in(repo: Repo, i: u64, from: u64, to: u64, skip: str, mut out: std.bytes.Bytes) -> u64 {
+    let lang = family(repo.files[i].path)
+    let seen = Set.new<str>()
+    let extern = Set.new<str>()
+    let rows: Vec<str> = []
+    for r in repo.files[i].recs {
+        let ref = r.tag == "R"
+        if (r.tag != "C" && r.tag != "M" && r.tag != "S" && !ref) || r.line < from || r.line > to { continue }
+        // the registration itself: `.post(..)` of a route
+        if r.tag == "M" && r.line == from && r.name == skip { continue }
+        let written: str = r.name.clone()
+        let name = asks_for(repo, i, r)
+        let n = lookup_defs(repo, name, lang)
+        // test helpers are not what product code calls, and `BigInt(x)` does not call an `interface BigInt`
+        let kept: Vec<Def> = []
+        for d in n.defs {
+            if is_test(repo.files[d.file].path) && !is_test(repo.files[i].path) { continue }
+            if r.tag == "C" && type_kind(d.kind) { continue }
+            kept.push(d.clone())
+        }
+        n.defs = kept
+        if ref && !callable(n) { continue }
+        let row = ""
+        let library = (r.tag == "C" || ref) && outside(repo, i, written)
+        let p = if n.defs.len() == 0 || library { elsewhere() } else { place(repo, i, lang, n, r) }
+        if p.to.len() == 1 {
+            let d = n.defs[p.to[0]]
+            // the definition's own name on its first line, or a local declared inside
+            if d.file == i && d.line == r.line && ref { continue }
+            // no types: `x.update()` reaches the repo's only `update` on the name alone
+            let guess = if p.guess { " (by name)" } else { "" }
+            row = "$name ${repo.files[d.file].shown}:${d.line}$guess"
+        } else if (p.to.len() > 1 || p.open && n.defs.len() > 0) && !outside(repo, i, written) {
+            // a reference that cannot be placed is more likely a local
+            if ref { continue }
+            let where: Vec<str> = []
+            let pool: Vec<u64> = []
+            if p.to.len() > 1 { for k in p.to { pool.push(k) } } else { for k in 0..n.defs.len() { pool.push(k) } }
+            for k in pool {
+                let file = repo.files[n.defs[k].file].shown.clone()
+                if !where.contains(file.clone()) { where.push(file) }
+            }
+            let shown = std.text.join(where.slice(0, std.num.min(where.len(), 3)), " ")
+            let word = if p.to.len() > 1 { "implementations" } else { "ambiguous" }
+            row = "$name $word (${pool.len()}): $shown"
+        } else {
+            if !ref { let _ = extern.insert(name.clone()) }
+            continue
+        }
+        let by_ref = if ref { " ref" } else { "" }
+        if seen.insert(row.clone()) { rows.push(" ${r.line} $row$by_ref\n") }
+    }
+    capped(rows.view_of(), 80, mut out)
+    if extern.len() > 0 {
+        let names = extern.items_view()
+        let more = if names.len() > 20 { " +${names.len() - 20} more" } else { "" }
+        let list: Vec<str> = []
+        for n in names {
+            if list.len() < 20 { list.push(n.clone()) }
+        }
+        out.push_str(" not in repo: ${std.text.join(list, ", ")}$more\n")
+    }
+    rows.len() + extern.len()
+}
+
+/// Outbound calls of each definition (or route) called `name`. Returns how many were found.
+pub fn callees(mut repo: Repo, e: Engine, top: str, name: str, path: str, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let found: u64 = 0
+    if is_route(name) {
+        need_routes(mut repo, e, top)
+        for x in route_list(repo) {
+            if x.key != name || !repo.files[x.file].path.contains(path) { continue }
+            out.push_str("== ${repo.files[x.file].shown}:${x.line}-${x.end} $name\n")
+            let registers = lower(x.key.split(" ")[0])
+            need_called(mut repo, e, top, x.file, x.line, x.end)?
+            found += calls_in(repo, x.file, x.line, x.end, registers, mut out)
+        }
+        return found
+    }
+    need(mut repo, e, top, name, true)
+    for i in 0..repo.files.len() {
+        if !repo.files[i].path.contains(path) { continue }
+        let mine: Vec<Rec> = []
+        for r in repo.files[i].recs {
+            if r.tag == "D" && matches(r.name, name) { mine.push(r.clone()) }
+        }
+        for r in mine {
+            out.push_str("== ${repo.files[i].shown}:${span(r)} ${r.name}\n")
+            need_called(mut repo, e, top, i, r.line, r.end)?
+            found += calls_in(repo, i, r.line, r.end, "", mut out)
+        }
+    }
+    found
+}
+
+/// The smallest definition of the file holding `line`.
+priv fn enclosing(recs: [Rec], line: u64) -> Option<Rec> {
+    let best: Option<Rec> = .None
+    let size: u64 = std.u64.MAX
+    for r in recs {
+        if r.tag == "D" && r.line <= line && line <= r.end && r.end - r.line < size {
+            size = r.end - r.line
+            best = .Some(r.clone())
+        }
+    }
+    best
+}
+
+/// Returns how many matches were left out for being in tests under `--no-tests`.
+pub fn search(e: Engine, top: str, prefix: str, pattern: str, path: str, no_tests: bool, mut bad: Vec<File>, mut out: std.bytes.Bytes) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    // exit 1 with nothing on stderr is "no match"
+    let found = try { git(top, ["grep", "-z", "-n", "-I", "--untracked", "-E", "-e", pattern.clone()])? } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stderr.trim().is_empty() { fail std.sys.Nonzero { output: output.clone() } }
+            ""
+        },
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path: path.clone(), kind: kind.clone() } },
+    }
+    let code: Vec<str> = []
+    let tests: Vec<str> = []
+    let test_files: Vec<str> = []
+    let hidden: u64 = 0
+    for row in found.lines() {
+        let cut = row.find("\0") catch { _ => continue }
+        let file: str = row[0..cut].clone()
+        // PATH is a substring of the path, as in every other command
+        if !file.contains(path) || is_secret(file) { continue }
+        if !is_test(file) {
+            code.push(row.clone())
+        } else if no_tests {
+            hidden += 1
+        } else {
+            tests.push(row.clone())
+            test_files.push(relative(prefix, file))
+        }
+    }
+    let alone = code.len() == 0
+    let rows: [str] = if alone { tests.view_of() } else { code.view_of() }
+    let file = ""
+    let recs: Vec<Rec> = []
+    let files: u64 = 0
+    let safe: Vec<str> = []
+    for i in 0..rows.len() {
+        let f = rows[i].split("\0")
+        if f.len() < 3 { continue }
+        if f[0] != file {
+            file = f[0].clone()
+            files += 1
+            recs = []
+            safe = []
+            if i < 60 {
+                let whole = try { std.sys.Fs.read_text("$top/$file")? } catch {
+                    std.sys.IoError { .. } => "",
+                    std.Malformed => "",
+                }
+                safe = redacted(file, whole.lines().view_of())
+                out.push_str("${relative(prefix, file)}\n")
+                if !doc_of(file).is_empty() { recs = doc_records(top, file) }
+                if !language_of(file).is_empty() {
+                    if read_file(e, top, prefix, FileRef { path: file.clone(), blob: "" }) is .Some(x) {
+                        recs = x.recs.clone()
+                        if x.bad > 0 { bad.push(File { path: x.path.clone(), shown: x.shown.clone(), recs: [], bad: x.bad }) }
+                    }
+                }
+            }
+        }
+        if i >= 60 { continue }
+        let line = std.num.parse_u64(f[1]) catch { _ => 0 }
+        let inside = if enclosing(recs.view_of(), line) is .Some(r) { " ${r.name}" } else { "" }
+        // the file as a whole decides what hides; a line that cannot be re-read is judged alone
+        let shown = if line > 0 && line <= safe.len() { safe[line - 1].clone() } else { scrub(f[2]) }
+        let text: str = shown.trim().clone()
+        let cut = if text.len() > 120 { "${text[0..text.floor_char_boundary(120)]}..." } else { text }
+        out.push_str(" $line$inside: $cut\n")
+    }
+    if rows.len() > 60 { out.push_str("... +${rows.len() - 60} more matches, ${files} files in all; narrow with PATH\n") }
+    if !alone && tests.len() > 0 { out.push_str("tests (${tests.len()}): ${tally(test_files.view_of())}\n") }
+    hidden
+}
+
+/// New-side line ranges per file of `git diff BASE`, plus untracked files whole.
+priv fn changed(top: str, base: str) -> Map<str, Vec<u64>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let out = Map.new<str, Vec<u64>>()
+    let diff = git(top, ["-c", "core.quotepath=off", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--merge-base", base.clone(), "--"])?
+    let file = ""
+    for line in diff.lines() {
+        if line.starts_with("+++ ") {
+            file = if line.starts_with("+++ b/") { line[6..line.len()].trim().clone() } else { "" }
+        } else if line.starts_with("@@ ") && !file.is_empty() {
+            let part = line.split(" ")
+            if part.len() < 3 { continue }
+            let span = part[2].replace("+", "").split(",")
+            let from = std.num.parse_u64(span[0]) catch { _ => continue }
+            let count: u64 = if span.len() > 1 { std.num.parse_u64(span[1]) catch { _ => 1 } } else { 1 }
+            let lines = out.lookup(file) ?? []
+            // a pure deletion still touches the symbol around it
+            if count == 0 { lines.push(from) }
+            for n in from..from + count { lines.push(n) }
+            out.insert(file.clone(), lines)
+        }
+    }
+    for p in git(top, ["ls-files", "-z", "-o", "--exclude-standard"])?.split("\0") {
+        if p.is_empty() { continue }
+        let every: Vec<u64> = []
+        out.insert(p.clone(), every)
+    }
+    out
+}
+
+pub fn impact(mut repo: Repo, e: Engine, top: str, base: str, depth: u64, no_tests: bool, mut out: std.bytes.Bytes) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let edits = changed(top, base)?
+    let paths: Vec<str> = []
+    for p in edits.keys_view() { paths.push(p.clone()) }
+    paths.sort()
+    let symbols: u64 = 0
+    for p in paths {
+        // shortcut: deleted files and deleted symbols have no new side to report
+        let i = repo.at.lookup(p) ?? std.u64.MAX
+        if i == std.u64.MAX || p.contains(".gen.") || no_tests && is_test(p) { continue }
+        let want = Vec.filled<bool>(repo.files.len(), false)
+        want[i] = true
+        load_files(mut repo, e, top, want.view_of())
+        let lines = edits.lookup(p) ?? []
+        let touched: Vec<Rec> = []
+        let seen = Set.new<str>()
+        if lines.len() == 0 {
+            for r in repo.files[i].recs {
+                if r.tag == "D" { touched.push(r.clone()) }
+            }
+        }
+        for n in lines {
+            if enclosing(repo.files[i].recs.view_of(), n) is .Some(r) {
+                if seen.insert("${r.line}:${r.name}") { touched.push(r.clone()) }
+            }
+        }
+        for r in touched {
+            symbols += 1
+            if symbols > 60 { continue }
+            let visited = Set.new<str>()
+            let got = walk(mut repo, e, top, [Target { name: r.name.clone(), file: i, line: r.line }], depth, no_tests, mut visited)?
+            let open = if total(got.open) > 0 { ", ${total(got.open)} ambiguous" } else { "" }
+            out.push_str("${repo.files[i].shown}:${r.line} ${r.name} (${total(got.calls)} calls$open)\n")
+            emit(got.calls, 6, " ", mut out)
+        }
+    }
+    if symbols > 60 { out.push_str("... +${symbols - 60} more changed symbols\n") }
+}

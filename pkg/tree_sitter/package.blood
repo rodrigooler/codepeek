@@ -1,0 +1,8 @@
+// Vendored from Blood v0.0.22 `pkg/tree_sitter` (tests removed), patched in scanner.blood
+// so the JavaScript external scanner also serves typescript and tsx, and `&` stays inside JSX text.
+Package {
+    name: "tree_sitter"
+    src: "."
+    deps: []
+    caps: [.Random]
+}

@@ -1,0 +1,359 @@
+namespace codemap
+
+// The inverted index: which blobs mention or define a name, so a query loads only those files.
+// One directory per repository (shared by its worktrees) of immutable segments. A blob no readable
+// segment lists is indexed again, so a missing or damaged segment costs time, never an answer.
+//
+// Segment: "CMI1", ndocs, nwords, words_len, post_len; docs (lang byte, 40 hex blob, u32 bad line);
+// word_at[nwords] and post_at[nwords + 1]; words as "\nfoo\nbar\n"; postings as varints of
+// (doc delta << 1 | defines); xxh64 of all that.
+// shortcut: blobs no checkout holds any more stay in the index; delete the cache directory to shed them
+
+priv const DOC: u64 = 45
+priv const HEAD: u64 = 20
+/// `bad` of a blob whose text is not UTF-8: the file is skipped with a warning.
+const SKIPPED: u64 = 4294967295
+/// Not a source word: marks the files holding route records.
+const ROUTES: str = "#routes"
+
+priv struct Segment {
+    path: str,
+    data: Vec<u8>,
+    ndocs: u64,
+    nwords: u64,
+    // offsets of the sections
+    word_at: u64,
+    post_at: u64,
+    words: u64,
+    post: u64,
+}
+
+pub struct Index {
+    pub dir: str,
+    segments: Vec<Segment>,
+}
+
+pub fn index_new(dir: str) -> Index { Index { dir: dir.clone(), segments: [] } }
+
+priv fn u32_at(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+
+priv fn segment(path: str, move data: Vec<u8>) -> Option<Segment> {
+    let n = data.len()
+    if n < HEAD + 12 { return .None }
+    let v = data.view_of()
+    if !(v[0] == 'C' && v[1] == 'M' && v[2] == 'I' && v[3] == '1') { return .None }
+    let sum = u32_at(v, n - 8) | (u32_at(v, n - 4) << 32)
+    if std.hash.xxh64(v[0..n - 8], 0) != sum { return .None }
+    let ndocs = u32_at(v, 4)
+    let nwords = u32_at(v, 8)
+    let word_at = HEAD + ndocs * DOC
+    let post_at = word_at + nwords * 4
+    let words = post_at + (nwords + 1) * 4
+    let post = words + u32_at(v, 12)
+    if post + u32_at(v, 16) + 8 != n { return .None }
+    .Some(Segment { path: path.clone(), data, ndocs, nwords, word_at, post_at, words, post })
+}
+
+pub fn index_load(dir: str) -> Index needs { std.sys.Fs, std.sys.Stdio } {
+    let idx = index_new(dir)
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".seg") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        let path = "$dir/$name"
+        // gone: another process merged it away; its blobs are simply indexed again
+        let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => continue }
+        if segment(path, data) is .Some(s) {
+            idx.segments.push(s)
+        } else {
+            std.sys.Stdio.eprintln("codemap: damaged index segment, rebuilding")
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    idx
+}
+
+pub fn doc_key(lang: str, blob: str) -> str {
+    let code = if lang == "js" { "j" } else if lang == "tsx" { "x" } else if lang == "ts" { "t" } else if lang == "rust" { "r" } else if lang == "rescript" { "s" } else if lang == "c" { "c" } else if lang == "go" { "g" } else if lang == "java" { "v" } else if lang == "py" { "p" } else if lang == "sh" { "h" } else if lang == "sql" { "q" } else if lang == "make" { "m" } else { "b" }
+    "$code$blob"
+}
+
+priv fn key_of(s: Segment, d: u64) -> str {
+    let at = HEAD + d * DOC
+    try { std.text.from_utf8_slice(s.data.view_of()[at..at + 41])? } catch { std.Malformed => "" }
+}
+
+/// Every indexed blob with its `bad` line.
+pub fn index_docs(idx: Index) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    for s in idx.segments {
+        for d in 0..s.ndocs { out.insert(key_of(s, d), u32_at(s.data.view_of(), HEAD + d * DOC + 41)) }
+    }
+    out
+}
+
+pub fn word_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' || b >= 128
+}
+
+/// The last word starting at or before offset `at` of the words section.
+priv fn word_index(s: Segment, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.nwords
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if u32_at(s.data.view_of(), s.word_at + mid * 4) <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// `doc << 1 | defines` for each posting of word `w`.
+priv fn postings(s: Segment, w: u64) -> Vec<u64> {
+    let v = s.data.view_of()
+    let at = s.post + u32_at(v, s.post_at + w * 4)
+    let end = s.post + u32_at(v, s.post_at + w * 4 + 4)
+    let out: Vec<u64> = []
+    let doc: u64 = 0
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < end {
+        let b = v[at].to_u64()
+        at += 1
+        value |= (b & 127) << shift
+        if b >= 128 {
+            shift += 7
+            continue
+        }
+        doc += value >> 1
+        out.push((doc << 1) | (value & 1))
+        value = 0
+        shift = 0
+    }
+    out
+}
+
+/// Keys of the blobs whose text holds `name` inside some word; with `defs`, only those defining a
+/// name whose last part is exactly `name`. `name` must be made of word bytes, or be `ROUTES`.
+pub fn index_find(idx: Index, name: str, defs: bool) -> Set<str> {
+    let out = Set.new<str>()
+    let needle = std.bytes.of_str(if defs || name == ROUTES { "\n$name\n" } else { name.clone() })
+    for s in idx.segments {
+        let v = s.data.view_of()
+        let words = v[s.words..s.post]
+        let seen = Vec.filled<bool>(s.ndocs, false)
+        let from: u64 = 0
+        loop {
+            let hit = std.bytes.find(words, from, words.len(), needle.view_of())
+            if hit >= words.len() { break }
+            // the needle of an exact search starts on the newline before the word
+            let w = word_index(s, if words[hit] == '\n' { hit + 1 } else { hit })
+            for p in postings(s, w) {
+                let d = p >> 1
+                if seen[d] || defs && (p & 1) == 0 { continue }
+                seen[d] = true
+                let _ = out.insert(key_of(s, d))
+            }
+            if w + 1 >= s.nwords { break }
+            from = u32_at(v, s.word_at + (w + 1) * 4) - 1
+        }
+    }
+    out
+}
+
+/// The postings of blobs not yet written to a segment.
+pub struct Batch {
+    docs: std.bytes.Bytes,
+    pub ndocs: u64,
+    // ascending `doc << 1 | defines` per word
+    words: Map<str, Vec<u64>>,
+    pub bytes: u64,
+}
+
+pub fn batch_new() -> Batch { Batch { docs: std.bytes.Bytes.new(), ndocs: 0, words: Map.new(), bytes: 0 } }
+
+priv fn post(mut b: Batch, word: str, doc: u64, defines: u64) {
+    let list = b.words.remove(word.clone()) ?? []
+    let n = list.len()
+    if n == 0 || (list[n - 1] >> 1) != doc { list.push((doc << 1) | defines) } else if defines == 1 { list[n - 1] = (doc << 1) | 1 }
+    b.words.insert(word.clone(), list)
+}
+
+/// Adds one blob: every word of its text, and which of them it defines.
+pub fn batch_add(mut b: Batch, key: str, bad: u64, src: [u8], recs: [Rec]) {
+    let doc = b.ndocs
+    b.docs.push_str(key)
+    b.docs.push_u32_le(bad.to_u32())
+    b.ndocs += 1
+    b.bytes += src.len()
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if !word_byte(src[i]) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < n && word_byte(src[i]) { i += 1 }
+        let word = try { std.text.from_utf8_slice(src[from..i])? } catch { std.Malformed => "" }
+        if !word.is_empty() && seen.insert(word.clone()) { post(mut b, word, doc, 0) }
+    }
+    let routes = false
+    for r in recs {
+        if r.tag == "H" || r.tag == "P" || r.tag == "U" { routes = true }
+        if r.tag != "D" { continue }
+        let parts = r.name.split(".")
+        let last: str = parts[parts.len() - 1].clone()
+        post(mut b, last, doc, 1)
+    }
+    if routes { post(mut b, ROUTES, doc, 0) }
+}
+
+priv struct Writer {
+    word_at: std.bytes.Bytes,
+    post_at: std.bytes.Bytes,
+    words: std.bytes.Bytes,
+    post: std.bytes.Bytes,
+    nwords: u64,
+}
+
+priv fn writer() -> Writer {
+    let w = Writer { word_at: std.bytes.Bytes.new(), post_at: std.bytes.Bytes.new(), words: std.bytes.Bytes.new(), post: std.bytes.Bytes.new(), nwords: 0 }
+    w.words.push_byte('\n')
+    w
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, n: u64) { out.push_u32_le(n.to_u32()) }
+
+priv fn put_word(mut w: Writer, word: [u8], list: [u64]) {
+    put_u32(mut w.word_at, w.words.len())
+    w.words.push_bytes(word)
+    w.words.push_byte('\n')
+    put_u32(mut w.post_at, w.post.len())
+    let prev: u64 = 0
+    for p in list {
+        let value = (((p >> 1) - prev) << 1) | (p & 1)
+        prev = p >> 1
+        while value >= 128 {
+            w.post.push_byte(((value & 127) | 128).to_u8())
+            value >>= 7
+        }
+        w.post.push_byte(value.to_u8())
+    }
+    w.nwords += 1
+}
+
+/// Writes the segment (best effort: it serves this run either way) and adds it to the index.
+priv fn put_segment(mut idx: Index, docs: [u8], ndocs: u64, move w: Writer) needs { std.sys.Fs, std.sys.Stdio } {
+    put_u32(mut w.post_at, w.post.len())
+    let out = std.bytes.Bytes.with_capacity(HEAD + docs.len() + w.word_at.len() + w.post_at.len() + w.words.len() + w.post.len() + 8)
+    out.push_str("CMI1")
+    put_u32(mut out, ndocs)
+    put_u32(mut out, w.nwords)
+    put_u32(mut out, w.words.len())
+    put_u32(mut out, w.post.len())
+    out.push_bytes(docs)
+    out.push_bytes(w.word_at.view_of())
+    out.push_bytes(w.post_at.view_of())
+    out.push_bytes(w.words.view_of())
+    out.push_bytes(w.post.view_of())
+    let sum = std.hash.xxh64(out.view_of(), 0)
+    out.push_u64_le(sum)
+    let path = "${idx.dir}/$sum.seg"
+    try {
+        std.sys.Fs.make_dir_all(idx.dir)?
+        std.sys.Fs.write_atomic(path, out.view_of())?
+    } catch {
+        err => std.sys.Stdio.eprintln("codemap: index not written: $err"),
+    }
+    let data = std.bytes.Bytes.into_vec(out)
+    if segment(path, data) is .Some(s) { idx.segments.push(s) }
+}
+
+pub fn batch_flush(mut idx: Index, move b: Batch) needs { std.sys.Fs, std.sys.Stdio } {
+    if b.ndocs == 0 { return }
+    let keys: Vec<str> = []
+    for k in b.words.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let w = writer()
+    for k in keys {
+        let list = b.words.remove(k.clone()) ?? []
+        put_word(mut w, std.bytes.of_str(k).view_of(), list.view_of())
+    }
+    put_segment(mut idx, b.docs.view_of(), b.ndocs, w)
+}
+
+priv fn word_of(s: Segment, w: u64) -> str {
+    let v = s.data.view_of()
+    let at = s.words + u32_at(v, s.word_at + w * 4)
+    let end = std.bytes.find_byte(v, at, s.post, '\n')
+    try { std.text.from_utf8_slice(v[at..end])? } catch { std.Malformed => "" }
+}
+
+/// Past 8 small segments, merges them into one. A merged segment is deleted only after the new one
+/// is in place, so a concurrent reader at worst indexes some blobs again.
+pub fn index_merge(mut idx: Index) needs { std.sys.Fs, std.sys.Stdio } {
+    let small: u64 = 64 * 1024 * 1024
+    let count: u64 = 0
+    for s in idx.segments {
+        if s.data.len() < small { count += 1 }
+    }
+    if count <= 8 { return }
+    let keep: Vec<Segment> = []
+    let old: Vec<Segment> = []
+    let all = std.mem.take(mut idx.segments)
+    for s in move all {
+        if s.data.len() < small { old.push(move s) } else { keep.push(move s) }
+    }
+    idx.segments = keep
+    // doc ids of the merged segment; a blob two segments list is kept once
+    let docs = std.bytes.Bytes.new()
+    let ids = Map.new<str, u64>()
+    let remap: Vec<Vec<u64>> = []
+    let ndocs: u64 = 0
+    for s in old {
+        let map: Vec<u64> = []
+        for d in 0..s.ndocs {
+            let key = key_of(s, d)
+            if ids.contains(key.clone()) {
+                map.push(std.u64.MAX)
+            } else {
+                ids.insert(key, ndocs)
+                docs.push_bytes(s.data.view_of()[HEAD + d * DOC..HEAD + (d + 1) * DOC])
+                map.push(ndocs)
+                ndocs += 1
+            }
+        }
+        remap.push(map)
+    }
+    let at = Vec.filled<u64>(old.len(), 0)
+    let heads: Vec<str> = []
+    for s in old { heads.push(if s.nwords > 0 { word_of(s, 0) } else { "" }) }
+    let w = writer()
+    loop {
+        let best: Option<str> = .None
+        for i in 0..old.len() {
+            if at[i] < old[i].nwords && (best.is_none() || heads[i] < (best ?? "")) { best = .Some(heads[i].clone()) }
+        }
+        let .Some(word) = best else { break }
+        let list: Vec<u64> = []
+        for i in 0..old.len() {
+            if at[i] >= old[i].nwords || heads[i] != word { continue }
+            for p in postings(old[i], at[i]) {
+                let d = remap[i][p >> 1]
+                if d != std.u64.MAX { list.push((d << 1) | (p & 1)) }
+            }
+            at[i] += 1
+            if at[i] < old[i].nwords { heads[i] = word_of(old[i], at[i]) }
+        }
+        if list.len() > 0 { put_word(mut w, std.bytes.of_str(word).view_of(), list.view_of()) }
+    }
+    put_segment(mut idx, docs.view_of(), ndocs, w)
+    let kept = idx.segments[idx.segments.len() - 1].path.clone()
+    for s in old {
+        if s.path != kept { try { std.sys.Fs.remove(s.path)? } catch { std.sys.IoError { .. } => {} } }
+    }
+}

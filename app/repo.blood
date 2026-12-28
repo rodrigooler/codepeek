@@ -1,0 +1,382 @@
+namespace codemap
+
+// The files of one checkout with their records, and which definition an import points at.
+
+pub struct File {
+    // relative to the repo root
+    pub path: str,
+    // relative to the current directory, what gets printed
+    pub shown: str,
+    pub recs: Vec<Rec>,
+    // first line the parser could not read; 0 when the whole file parsed
+    pub bad: u64,
+}
+
+pub struct Package {
+    pub name: str,
+    // "" or "dir/"
+    pub dir: str,
+    pub json: str,
+}
+
+pub struct Repo {
+    pub files: Vec<File>,
+    pub at: Map<str, u64>,
+    pub packages: Vec<Package>,
+    // per file: its blob id ("" when read at open) and whether `recs` is filled
+    pub blobs: Vec<str>,
+    pub loaded: Vec<bool>,
+    pub idx: Index,
+}
+
+pub fn relative(prefix: str, path: str) -> str {
+    if path.starts_with(prefix) { return path[prefix.len()..path.len()].clone() }
+    let out = ""
+    for c in prefix.chars() {
+        if c == '/' { out.push("../") }
+    }
+    out.push(path)
+    out
+}
+
+/// Extracts one file, reporting what could not be read.
+pub fn read_file(e: Engine, top: str, prefix: str, f: FileRef) -> Option<File> needs { std.sys.Fs, std.sys.Stdio } {
+    let x = try { extract(e, top, f)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("codemap: ${f.path}: cannot read: $kind")
+            return .None
+        },
+        std.Malformed => {
+            std.sys.Stdio.eprintln("codemap: ${f.path}: skipped, not valid UTF-8")
+            return .None
+        },
+    }
+    .Some(File { path: f.path.clone(), shown: relative(prefix, f.path), recs: x.recs.clone(), bad: x.bad_line })
+}
+
+/// Every source file with its records, or only `just` when it is not empty.
+pub fn load_repo(e: Engine, top: str, prefix: str, just: str, move listed: Vec<FileRef>) -> Repo needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo = Repo { files: [], at: Map.new(), packages: [], blobs: [], loaded: [], idx: index_new("") }
+    for f in listed {
+        if language_of(f.path).is_empty() {
+            add_package(mut repo, top, f.path)
+        } else if just.is_empty() || f.path == just {
+            if read_file(e, top, prefix, f) is .Some(file) {
+                repo.at.insert(file.path.clone(), repo.files.len())
+                repo.files.push(file)
+            }
+        }
+    }
+    repo
+}
+
+pub fn add_package(mut repo: Repo, top: str, path: str) needs { std.sys.Fs } {
+    let json = try { std.sys.Fs.read_text("$top/$path")? } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed => return,
+    }
+    let name = try { std.json.Cursor.new(std.bytes.of_str(json).view_of()).field("name")?.as_str()? } catch { std.json.Bad => return }
+    let dir: str = path[0..path.len() - 12].clone()
+    repo.packages.push(Package { name, dir, json })
+}
+
+priv fn minified(path: str) -> bool {
+    is_js(path) && (path.contains(".min.") || path.contains(".bundle."))
+}
+
+/// Indexes the clean files no segment lists; their blob is cleared when the bytes on disk are not it.
+priv fn index_missing(e: Engine, top: str, mut files: Vec<FileRef>, mut idx: Index, mut docs: Map<str, u64>) needs { std.sys.Fs, std.sys.Stdio } {
+    let todo: Vec<u64> = []
+    let queued = Set.new<str>()
+    for i in 0..files.len() {
+        if files[i].blob.is_empty() || language_of(files[i].path).is_empty() || minified(files[i].path) { continue }
+        let key = doc_key(language_of(files[i].path), files[i].blob)
+        if !docs.contains(key.clone()) && queued.insert(key) { todo.push(i) }
+    }
+    if todo.len() == 0 { return }
+    if todo.len() > 5000 { std.sys.Stdio.eprintln("codemap: indexing ${todo.len()} files") }
+    let batch = batch_new()
+    for i in todo {
+        let path = files[i].path.clone()
+        let blob = files[i].blob.clone()
+        let key = doc_key(language_of(path), blob)
+        // unreadable or rewritten by a filter: read on every run, which also reports it
+        let src = try { std.sys.Fs.read("$top/$path")? } catch {
+            std.sys.IoError { .. } => {
+                files[i].blob = ""
+                continue
+            },
+        }
+        let real = try { blob_id(src.view_of())? } catch { std.Malformed => "" }
+        if real != blob {
+            files[i].blob = ""
+            continue
+        }
+        let x = try { extract(e, top, FileRef { path: path.clone(), blob: blob.clone() })? } catch {
+            std.sys.IoError { .. } => {
+                files[i].blob = ""
+                continue
+            },
+            std.Malformed => Extract { recs: [], bad_line: SKIPPED },
+        }
+        docs.insert(key.clone(), x.bad_line)
+        batch_add(mut batch, key, x.bad_line, src.view_of(), x.recs.view_of())
+        // bounded memory: a segment per 128 MB of source
+        if batch.bytes > 128 * 1024 * 1024 { batch_flush(mut idx, std.mem.replace(mut batch, batch_new())) }
+    }
+    batch_flush(mut idx, batch)
+    index_merge(mut idx)
+}
+
+priv fn plain(word: str) -> bool {
+    !word.is_empty() && std.bytes.of_str(word).view_of().all { b => word_byte(b) }
+}
+
+/// The keys `index_find` gives for `word`. A word with other bytes (`a-b`) may be in any blob that
+/// holds all its plain runs: more files loaded, never fewer.
+priv fn candidates(idx: Index, word: str, defs: bool) -> Option<Set<str>> {
+    if word == ROUTES || plain(word) { return .Some(index_find(idx, word, defs)) }
+    let out: Option<Set<str>> = .None
+    let run = ""
+    for c in "$word ".chars() {
+        if c.to_u64() >= 128 || word_byte(c.to_u64().to_u8()) {
+            run.push_char(c)
+            continue
+        }
+        if run.is_empty() { continue }
+        let found = index_find(idx, run, false)
+        if out is .Some(have) {
+            let both = Set.new<str>()
+            for k in have.items_view() {
+                if found.contains(k.clone()) { let _ = both.insert(k.clone()) }
+            }
+            out = .Some(both)
+        } else {
+            out = .Some(found)
+        }
+        run = ""
+    }
+    out
+}
+
+/// Which files hold `name` in their text, or with `defs` may define it.
+pub fn matching(repo: Repo, top: str, name: str, defs: bool) -> Vec<bool> needs { std.sys.Fs } {
+    let out = Vec.filled<bool>(repo.files.len(), false)
+    let parts = name.split(".")
+    let word: str = parts[parts.len() - 1].clone()
+    if word.is_empty() { return out }
+    let keys = candidates(repo.idx, word, defs)
+    for i in 0..repo.files.len() {
+        // a file read at open is loaded already; it only matters to the parse-error note
+        if repo.blobs[i].is_empty() {
+            if name != ROUTES && repo.files[i].bad > 0 {
+                out[i] = (try { std.sys.Fs.read_text("$top/${repo.files[i].path}")? } catch {
+                    std.sys.IoError { .. } => "",
+                    std.Malformed => "",
+                }).contains(word)
+            }
+        } else if keys is .Some(k) {
+            out[i] = k.contains(doc_key(language_of(repo.files[i].path), repo.blobs[i]))
+        } else {
+            out[i] = true
+        }
+    }
+    out
+}
+
+/// Fills in the records of files `want` marks, and of every file their imports lead to.
+pub fn load_files(mut repo: Repo, e: Engine, top: str, want: [bool]) needs { std.sys.Fs, std.sys.Stdio } {
+    let queue: Vec<u64> = []
+    for i in 0..repo.files.len() {
+        if want[i] && !repo.loaded[i] { queue.push(i) }
+    }
+    let k: u64 = 0
+    while k < queue.len() {
+        let i = queue[k]
+        k += 1
+        if repo.loaded[i] { continue }
+        repo.loaded[i] = true
+        if read_file(e, top, "", FileRef { path: repo.files[i].path.clone(), blob: repo.blobs[i].clone() }) is .Some(x) {
+            repo.files[i].recs = x.recs.clone()
+        }
+        for r in repo.files[i].recs {
+            if r.tag != "I" { continue }
+            let cut = r.info.find(" ") catch { _ => continue }
+            if resolve_spec(repo, repo.files[i].path, r.info[cut + 1..r.info.len()].clone()) is .Some(j) {
+                if !repo.loaded[j] { queue.push(j) }
+            }
+        }
+    }
+}
+
+/// Loads the files that mention `name` (`defs`: that may define it).
+pub fn need(mut repo: Repo, e: Engine, top: str, name: str, defs: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let want = matching(repo, top, name, defs)
+    load_files(mut repo, e, top, want.view_of())
+}
+
+/// Every source file of the checkout, with records only for those the index cannot vouch for; the
+/// rest are loaded as a query names them. With `name`, a C file that does not hold it keeps no
+/// records and no parse flag: C has no imports, so such a file cannot define or call it.
+pub fn open_repo(e: Engine, top: str, prefix: str, index_dir: str, name: str, move listed: Vec<FileRef>) -> Repo needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let files = move listed
+    let idx = index_load(index_dir)
+    let docs = index_docs(idx)
+    index_missing(e, top, mut files, mut idx, mut docs)
+    let parts = name.split(".")
+    let word: str = parts[parts.len() - 1].clone()
+    let hits: Option<Set<str>> = if word.is_empty() { .None } else { candidates(idx, word, false) }
+    let repo = Repo { files: [], at: Map.new(), packages: [], blobs: [], loaded: [], idx }
+    let now: Vec<bool> = []
+    for f in move files {
+        let lang = language_of(f.path)
+        if lang.is_empty() {
+            add_package(mut repo, top, f.path)
+            continue
+        }
+        let key = if f.blob.is_empty() { "" } else { doc_key(lang, f.blob) }
+        let holds = word.is_empty() || lang != "c" || (if !key.is_empty() { if hits is .Some(k) { k.contains(key.clone()) } else { true } } else {
+            (try { std.sys.Fs.read_text("$top/${f.path}")? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed => word.clone(),
+            }).contains(word)
+        })
+        let bad = if key.is_empty() || !holds { 0 } else { docs.lookup(key) ?? 0 }
+        if bad == SKIPPED {
+            std.sys.Stdio.eprintln("codemap: ${f.path}: skipped, not valid UTF-8")
+            continue
+        }
+        let file = File { path: f.path.clone(), shown: relative(prefix, f.path), recs: [], bad }
+        if key.is_empty() && holds {
+            // dirty, untracked or unindexable: read now
+            if read_file(e, top, prefix, f) is .Some(x) { file = x } else { continue }
+        }
+        repo.at.insert(file.path.clone(), repo.files.len())
+        repo.files.push(file)
+        repo.blobs.push(if holds && !minified(f.path) { f.blob.clone() } else { "" })
+        repo.loaded.push(false)
+        now.push(key.is_empty() && holds)
+    }
+    // imports of the files already read
+    let want = Vec.filled<bool>(repo.files.len(), false)
+    for i in 0..now.len() {
+        if !now[i] { continue }
+        repo.loaded[i] = true
+        for r in repo.files[i].recs {
+            if r.tag != "I" { continue }
+            let cut = r.info.find(" ") catch { _ => continue }
+            if resolve_spec(repo, repo.files[i].path, r.info[cut + 1..r.info.len()].clone()) is .Some(j) { want[j] = true }
+        }
+    }
+    load_files(mut repo, e, top, want.view_of())
+    repo
+}
+
+/// The file a module path without its extension names.
+priv fn module_file(repo: Repo, base: str) -> Option<u64> {
+    if repo.at.lookup(base) is .Some(i) { return .Some(i) }
+    // `./x.js` in TS source means x.ts
+    let stem = if base.ends_with(".js") { base[0..base.len() - 3].clone() } else { base.clone() }
+    for tail in [".ts", ".tsx", "/index.ts", "/index.tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.js", "/index.jsx"] {
+        if repo.at.lookup("$stem$tail") is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn exported(repo: Repo, p: Package, sub: str) -> Option<u64> {
+    let key = if sub.is_empty() { "." } else { "./$sub" }
+    for field in ["types", "bun", "source", "import", "default", ""] {
+        let target = try {
+            let exports = std.json.Cursor.new(std.bytes.of_str(p.json).view_of()).field("exports")?.field(key)?
+            if field.is_empty() { exports.as_str()? } else { exports.field(field)?.as_str()? }
+        } catch { std.json.Bad => continue }
+        if module_file(repo, std.path.normalize("${p.dir}$target")) is .Some(i) { return .Some(i) }
+    }
+    let rest = if sub.is_empty() { "index" } else { sub.clone() }
+    if module_file(repo, "${p.dir}src/$rest") is .Some(i) { return .Some(i) }
+    module_file(repo, "${p.dir}$rest")
+}
+
+/// The repo file an import specifier in `from` points at; `.None` for anything external.
+pub fn resolve_spec(repo: Repo, from: str, spec: str) -> Option<u64> {
+    let dir = try { std.path.parent(from)? } catch { std.NotFound => "" }
+    if spec.starts_with(".") { return module_file(repo, std.path.normalize(if dir.is_empty() { spec.clone() } else { "$dir/$spec" })) }
+    if spec.starts_with("@/") || spec.starts_with("~/") {
+        // shortcut: tsconfig `paths` is not read, `@/x` is the nearest `src/x` above; parse it if a repo maps otherwise
+        let at: str = dir.clone()
+        loop {
+            let base = if at.is_empty() { "src/" } else { "$at/src/" }
+            if module_file(repo, "$base${spec[2..spec.len()]}") is .Some(i) { return .Some(i) }
+            if at.is_empty() { return .None }
+            at = try { std.path.parent(at)? } catch { std.NotFound => "" }
+            if at == "." { at = "" }
+        }
+    }
+    for p in repo.packages {
+        if spec == p.name { return exported(repo, p, "") }
+        if spec.starts_with("${p.name}/") { return exported(repo, p, spec[p.name.len() + 1..spec.len()].clone()) }
+    }
+    .None
+}
+
+pub fn defines(f: File, name: str) -> bool {
+    f.recs.view_of().any { r => r.tag == "D" && matches(r.name, name) }
+}
+
+/// The file defining `name` as file `i` sees it through its imports and re-exports.
+pub fn follow(repo: Repo, i: u64, local: str, name: str, hops: u64) -> Option<u64> {
+    if hops > 8 { return .None }
+    for r in repo.files[i].recs {
+        if r.tag != "I" || (r.name != local && r.name != "*") { continue }
+        let cut = r.info.find(" ") catch { _ => continue }
+        let imported: str = r.info[0..cut].clone()
+        let spec: str = r.info[cut + 1..r.info.len()].clone()
+        if resolve_spec(repo, repo.files[i].path, spec) is .Some(j) {
+            let next = if imported == "*" || imported == "default" { name.clone() } else { imported }
+            if defines(repo.files[j], next) { return .Some(j) }
+            if follow(repo, j, next, next, hops + 1) is .Some(k) { return .Some(k) }
+        }
+    }
+    .None
+}
+
+pub struct Imported {
+    pub file: u64,
+    // the definition's name there; "*" for a default or namespace import
+    pub name: str,
+}
+
+/// Where the local name `local` of file `i` comes from, through re-exports.
+pub fn imported(repo: Repo, i: u64, local: str) -> Option<Imported> {
+    for r in repo.files[i].recs {
+        if r.tag != "I" || r.name != local { continue }
+        let cut = r.info.find(" ") catch { _ => continue }
+        let name: str = r.info[0..cut].clone()
+        let spec: str = r.info[cut + 1..r.info.len()].clone()
+        if resolve_spec(repo, repo.files[i].path, spec) is .Some(j) {
+            if name == "*" || name == "default" { return .Some(Imported { file: j, name: "*" }) }
+            if defines(repo.files[j], name) { return .Some(Imported { file: j, name }) }
+            if follow(repo, j, name, name, 0) is .Some(k) { return .Some(Imported { file: k, name }) }
+            return .Some(Imported { file: j, name })
+        }
+    }
+    .None
+}
+
+/// One line naming the unparsed files that can change the answer: those it prints, or those that
+/// mention the queried `name`.
+// shortcut: a call hidden in an unparsed file that only mentions a transitive caller is not flagged
+pub fn approximate(files: [File], top: str, name: str, out: str) -> str needs { std.sys.Fs } {
+    let hit: Vec<str> = []
+    for f in files {
+        if f.bad == 0 { continue }
+        let matters = out.contains(f.shown) || !name.is_empty() && (try { std.sys.Fs.read_text("$top/${f.path}")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed => "",
+        }).contains(name)
+        if matters { hit.push(if f.bad > 1 { "${f.shown}:${f.bad}" } else { f.shown.clone() }) }
+    }
+    if hit.len() == 0 { return "" }
+    let more = if hit.len() > 5 { " +${hit.len() - 5} more" } else { "" }
+    "codemap: approximate (parse errors): ${std.text.join(hit.slice(0, std.num.min(hit.len(), 5)), ", ")}$more"
+}
