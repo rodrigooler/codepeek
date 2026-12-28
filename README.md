@@ -4,6 +4,9 @@ Code lookups for coding agents, in few bytes: definitions, source, outlines, cal
 diff impact,
 HTTP routes and search by meaning.
 
+Install and set up in Claude Code, Codex or Antigravity: [docs/agents.md](docs/agents.md). Contributing:
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ```sh
 ./build.sh      # needs Blood 0.0.22 (BLOOD=/path/to/blood to override); writes bin/codepeek
 ./test.sh       # end-to-end, in temp dirs
