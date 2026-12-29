@@ -1,4 +1,4 @@
-// Vendored from Blood v0.0.26 `pkg/tree_sitter` (tests removed), patched in scanner.blood
+// Vendored from Blood v0.0.26 `pkg/tree_sitter` (tests removed), patched in scanner.blood, parser.blood and table.blood
 // so the JavaScript external scanner also serves typescript and tsx, and `&` stays inside JSX text.
 /// `tree_sitter`: an incremental GLR parser runtime for Tree-sitter ABI 14/15 `.bstb` v2 tables.
 /// Builds full concrete syntax trees with 32-byte nodes, sparse `Point` tracking, persistent

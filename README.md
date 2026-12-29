@@ -175,7 +175,8 @@ one is reported and rebuilt. `outline`, `search` and `ask` do not use it. Text a
 ## Sources
 
 - `pkg/tree_sitter`: from Blood v0.0.26, tests removed, `scanner.blood` patched (TS/TSX enabled,
-  `&` inside JSX text, no HTML-comment scanning).
+  `&` inside JSX text, no HTML-comment scanning). `parser.blood` builds the absent external scanner with
+  `ext_scanner_none()`, and `table.blood` accepts an empty-token lex start state.
 - `pkg/tree_sitter/scanner.blood` also ports the external scanners of tree-sitter-rust (`77a3747`) and
   tree-sitter-rescript (`d23cd68`).
 - `grammars/go.bstb` (tree-sitter-go `2346a3a`) and `grammars/java.bstb` (tree-sitter-java `e10607b`): no external scanner.
