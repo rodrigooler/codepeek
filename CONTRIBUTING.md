@@ -5,7 +5,7 @@ Issues and pull requests are welcome.
 ## Build and test
 
 ```sh
-BLOOD=/path/to/blood ./build.sh   # Blood 0.0.22
+./build.sh   # Blood 0.0.26, pinned in workspace.blood: blood toolchain install 0.0.26
 ./test.sh                         # end-to-end, in temp dirs; must end with "failures: 0"
 ```
 

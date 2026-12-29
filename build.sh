@@ -3,7 +3,7 @@
 # so it runs from any directory; rebuild after moving the checkout.
 set -euo pipefail
 cd "$(dirname "$0")"
-BLOOD=${BLOOD:-$HOME/.local/blood-0.0.22/blood}
+BLOOD=${BLOOD:-$HOME/.blood/bin/blood}
 
 # The cache is keyed by a hash of everything that decides the extraction, so no version to bump.
 id=$(cat $(ls app/*.blood | grep -v generated) pkg/tree_sitter/*.blood grammars/*.bstb |

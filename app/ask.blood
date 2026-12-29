@@ -53,7 +53,7 @@ pub fn embed(sock: str, text: str) -> Option<Vec<u8>> needs { std.os.Libc } {
     let .Some(reply) = http(sock, "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body") else { return .None }
     let out: Vec<u8> = try {
         let encoded = std.json.Value.parse(reply)?.get("data")?.at(0)?.get("embedding")?.as_str() ?? ""
-        std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), std.enc.Base64.Standard)?
+        std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)?
     } catch {
         std.Malformed { .. } => return .None,
         std.NotFound { .. } => return .None,
@@ -179,7 +179,7 @@ pub fn ask(repo: Repo, top: str, cache: str, sock: str, model: str, question: st
             err => std.sys.Stdio.eprintln("codepeek: cache not written: $err"),
         }
     }
-    found.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.row.cmp(b.row) } }
+    found.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.row.cmp(b.row) } }
     for k in 0..std.num.min(found.len(), 10) { out.push_str(found[k].row) }
     0
 }
