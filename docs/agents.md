@@ -3,12 +3,14 @@
 ## Install
 
 codepeek is built from source with the [Blood](https://blood-lang.org) toolchain (built and tested with
-0.0.22; newer releases are not verified, and Blood is pre-alpha). Read an install script before you run it.
+0.0.26, pinned in `workspace.blood`; other releases are not verified, and Blood is pre-alpha). Read an install
+script before you run it.
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
 git clone https://github.com/rodrigooler/codepeek.git && cd codepeek
-BLOOD="$HOME/.blood/bin/blood" ./build.sh
+"$HOME/.blood/bin/blood" toolchain install 0.0.26
+./build.sh
 ln -s "$PWD/bin/codepeek" ~/.local/bin/codepeek   # any directory on PATH
 ```
 

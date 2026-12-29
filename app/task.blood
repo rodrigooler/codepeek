@@ -233,7 +233,7 @@ priv fn weighed(c: Cand) -> f64 {
 }
 
 priv fn by_score(mut cands: Vec<Cand>) {
-    cands.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else if a.file < b.file { Ordering.Less } else if a.file > b.file { Ordering.Greater } else { Ordering.Equal } }
+    cands.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.file < b.file { .Less } else if a.file > b.file { .Greater } else { .Equal } }
 }
 
 /// The symbols of one file worth opening: the closest in meaning, then those named like the task.

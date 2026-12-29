@@ -8,7 +8,7 @@ Install and set up in Claude Code, Codex or Antigravity: [docs/agents.md](docs/a
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
-./build.sh      # needs Blood 0.0.22 (BLOOD=/path/to/blood to override); writes bin/codepeek
+./build.sh      # needs Blood 0.0.26 (blood toolchain install 0.0.26); writes bin/codepeek
 ./test.sh       # end-to-end, in temp dirs
 codepeek overview [PATH]                  # one page to read before changing code (6 KB at most)
 codepeek def NAME [PATH]                  # path:line-end kind name
@@ -174,7 +174,7 @@ one is reported and rebuilt. `outline`, `search` and `ask` do not use it. Text a
 
 ## Sources
 
-- `pkg/tree_sitter`: from Blood v0.0.22, tests removed, `scanner.blood` patched (TS/TSX enabled,
+- `pkg/tree_sitter`: from Blood v0.0.26, tests removed, `scanner.blood` patched (TS/TSX enabled,
   `&` inside JSX text, no HTML-comment scanning).
 - `pkg/tree_sitter/scanner.blood` also ports the external scanners of tree-sitter-rust (`77a3747`) and
   tree-sitter-rescript (`d23cd68`).
